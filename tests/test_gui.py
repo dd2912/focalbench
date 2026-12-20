@@ -1,0 +1,1111 @@
+"""Run the real widgets with Qt's offscreen platform. No camera or display needed."""
+
+import os
+import time
+from dataclasses import replace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+pytest.importorskip("PySide6")
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFileDialog,
+    QLabel,
+    QLineEdit,
+    QListView,
+    QProgressBar,
+    QPushButton,
+    QTabWidget,
+    QTreeView,
+)
+
+from focalbench import Board, Settings
+from focalbench.ui import window as gui
+from focalbench.ui.dialogs import BoardDialog, ModelDialog, PrintSizeDialog
+from focalbench.ui.errors import GapDiagram
+from focalbench.ui.window import Window, application
+
+
+def test_linux_keyboard_data_is_ready_before_qt_starts(monkeypatch, tmp_path):
+    # Offscreen Qt never creates a Wayland keyboard, so check the construction boundary.
+    monkeypatch.setattr(gui.sys, "platform", "linux")
+    monkeypatch.setattr(gui.sys, "base_prefix", str(tmp_path / "conda"))
+    monkeypatch.setattr(os, "environ", {"QT_QPA_PLATFORM": "wayland"})
+    root = tmp_path / "xkb"
+    (root / "rules").mkdir(parents=True)
+    (root / "rules/evdev").touch()
+    (root / "symbols").mkdir()
+    monkeypatch.setattr(gui, "_SYSTEM_XKB_ROOTS", (tmp_path / "missing", root))
+
+    def create_app(_argv):
+        assert os.environ["XKB_CONFIG_ROOT"] == str(root)
+        assert os.environ["QT_QPA_PLATFORM"] == "wayland"
+        return Mock()
+
+    constructor = Mock(side_effect=create_app)
+    constructor.instance.return_value = None
+    monkeypatch.setattr(gui, "QApplication", constructor)
+    application()
+    constructor.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["custom", "base", "missing", "non-linux"])
+def test_keyboard_fallback_leaves_other_setups_alone(monkeypatch, tmp_path, case):
+    monkeypatch.setattr(gui.sys, "platform", "darwin" if case == "non-linux" else "linux")
+    monkeypatch.setattr(gui.sys, "base_prefix", str(tmp_path))
+    monkeypatch.setattr(os, "environ", {})
+    root = tmp_path / "system"
+    (root / "rules").mkdir(parents=True)
+    (root / "rules/evdev").touch()
+    if case != "missing":
+        (root / "symbols").mkdir()
+    monkeypatch.setattr(gui, "_SYSTEM_XKB_ROOTS", (root,))
+    if case == "custom":
+        monkeypatch.setenv("XKB_CONFIG_ROOT", str(tmp_path / "custom"))
+    if case == "base":
+        rules = tmp_path / "share/X11/xkb/rules"
+        rules.mkdir(parents=True)
+        (rules / "evdev").touch()
+
+    before = os.environ.get("XKB_CONFIG_ROOT")
+    gui._configure_xkb()
+    assert os.environ.get("XKB_CONFIG_ROOT") == before
+
+
+@pytest.fixture
+def desktop(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = application()
+    window = Window()
+    errors = []
+    window.error = errors.append
+    window.resize(1180, 750)
+    window.show()
+    app.processEvents()
+
+    def wait():
+        deadline = time.monotonic() + 30
+        while window.job and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        app.processEvents()
+        assert window.job is None
+        assert not errors
+
+    yield app, window, wait
+    window.close()
+    wait()
+
+
+def test_file_picker_text_contrast_on_dark_desktops(desktop, tmp_path, monkeypatch):
+    def luminance(color):
+        r, g, b = (
+            c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in color.getRgbF()[:3]
+        )
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    app, window, _ = desktop
+    # Let Qt save its last directory and dialog geometry in the test directory.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    original = app.palette()
+    dark = QPalette(original)
+    dark.setColor(QPalette.Base, QColor("#111113"))
+    dark.setColor(QPalette.AlternateBase, QColor("#202328"))
+    dark.setColor(QPalette.Text, QColor("#efefef"))
+    app.setPalette(dark)
+    picker = QFileDialog(window)
+    try:
+        picker.setOption(QFileDialog.DontUseNativeDialog)
+        picker.setDirectory(str(tmp_path))
+        picker.show()
+        app.processEvents()
+        field = picker.findChild(QLineEdit, "fileNameEdit")
+        for widget in (
+            picker.findChild(QListView, "listView"),
+            picker.findChild(QTreeView, "treeView"),
+            picker.findChild(QListView, "sidebar"),
+            field,
+            field.completer().popup(),
+        ):
+            widget.ensurePolished()
+            palette = widget.palette()
+            for group in (QPalette.Active, QPalette.Inactive):
+                for text, background in (
+                    (QPalette.Text, QPalette.Base),
+                    (QPalette.Text, QPalette.AlternateBase),
+                    (QPalette.HighlightedText, QPalette.Highlight),
+                ):
+                    levels = [luminance(palette.color(group, role)) for role in (text, background)]
+                    contrast = (max(levels) + 0.05) / (min(levels) + 0.05)
+                    assert contrast >= 4.5, (widget.objectName(), group, background, contrast)
+    finally:
+        picker.reject()
+        app.setPalette(original)
+
+
+def test_image_selection_charts_exclusions_and_export(desktop, samples, tmp_path, monkeypatch):
+    app, window, wait = desktop
+    assert not window.solve.isEnabled()
+    window.import_paths(samples)
+    wait()
+    assert window.solve.isEnabled() and window.fit is None
+    window.solve.click()
+    wait()
+    assert window.output.isEnabled()
+    assert window.fit.rms < 0.25
+    panel = window.workspace
+    chart = panel.diagnostics.chart
+    panel.grab()
+    assert len(chart.hits) == 12
+    point = chart.hits[4][0].center().toPoint()
+    QTest.mouseClick(chart, Qt.LeftButton, pos=point)
+    assert window.sidebar.table.currentRow() == 4
+    assert panel.scene.scene.index == panel.image.canvas.index == 4
+    for i in range(panel.diagnostics.tabs.count()):
+        panel.diagnostics.tabs.setCurrentIndex(i)
+        app.processEvents()
+        assert not panel.diagnostics.grab().isNull()
+    for i in range(panel.image.mode.count()):
+        panel.image.mode.setCurrentIndex(i)
+        app.processEvents()
+        assert not panel.image.canvas.image.isNull()
+    panel.scene.mode.setCurrentIndex(0)
+    panel.scene.grab()
+    assert len(panel.scene.scene.targets) == 12
+
+    window.sidebar.table.item(4, 0).setCheckState(Qt.Unchecked)
+    assert not window.output.isEnabled() and window.fit is None
+    assert panel.image.mode.currentText() == "Corners"
+    window.run_calibration()
+    wait()
+    assert len(window.fit.views) == 11
+    window.select_fit(4)
+    assert window.sidebar.table.currentRow() == 5
+    saved = tmp_path / "my.focal.json"
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "focalbench.ui.window.QFileDialog.getSaveFileName", lambda *_: (str(saved), "")
+        )
+        window.save()
+    window.new()
+    assert not window.views and not window.output.isEnabled()
+    window.open_path(saved)
+    wait()
+    assert len(window.fit.views) == 11
+    assert window.exclusions() == {4}
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "focalbench.ui.window.QFileDialog.getSaveFileName",
+            lambda *_: (str(tmp_path / "out.png"), ""),
+        )
+        window.export_file("png")
+    assert (tmp_path / "out.png").is_file()
+
+
+def test_cancel_does_not_replace_active_selection(desktop, samples):
+    _, window, wait = desktop
+    window.import_paths(samples[:4])
+    wait()
+    window.sample()
+    window.cancel_job()
+    wait()
+    assert not window.is_demo
+    assert len(window.views) == 4 and window.badge.text() == "Canceled"
+    window.sidebar.check_all(False)
+    assert not window.solve.isEnabled()
+    window.sidebar.check_all(True)
+    assert window.solve.isEnabled()
+    window.remove_image()
+    assert len(window.views) == 3
+
+
+def test_settings_validate_and_match_models(desktop):
+    app, window, _ = desktop
+    target = BoardDialog(window, Board())
+    assert target.value() == Board() and target.apply.isEnabled()
+    target.marker.setValue(26.0)
+    assert not target.apply.isEnabled()
+    target.kind.setCurrentIndex(1)
+    assert target.apply.isEnabled() and target.value().kind == "checkerboard"
+    lens = ModelDialog(window, Settings())
+    lens.model.setCurrentIndex(lens.model.findData("fisheye"))
+    lens.coefficients["k4"].setChecked(False)
+    lens.coefficients["p1"].setChecked(False)
+    assert lens.value() == Settings("fisheye", ("k4",))
+    lens.sensor_prior.setChecked(True)
+    assert lens.value().sensor_prior
+    lens.mode.setCurrentIndex(lens.mode.findData("automatic"))
+    assert not lens.value().sensor_prior
+    lens.show()
+    app.processEvents()
+    lens.mode.setCurrentIndex(lens.mode.findData("professional"))
+    for model in ("rational", "stereographic"):
+        lens.model.setCurrentIndex(lens.model.findData(model))
+        app.processEvents()
+        for toggle in lens.coefficients.values():
+            if toggle.isVisible():
+                assert toggle.height() >= toggle.sizeHint().height()
+        assert lens.sensor_prior.isVisible()
+    lens.close()
+
+
+def test_print_size_check_explains_scale_and_requires_agreement(desktop, monkeypatch):
+    app, window, _ = desktop
+    target = BoardDialog(window, Board())
+    target.show()
+
+    def enter_measurements(dialog):
+        dialog.show()
+        app.processEvents()
+        assert not dialog.use.isEnabled()
+        dialog.width_mm.setValue(216)
+        assert not dialog.use.isEnabled()
+        dialog.height_mm.setValue(150)
+        assert not dialog.use.isEnabled() and "reprint" in dialog.message.text()
+        dialog.height_mm.setValue(144)
+        app.processEvents()
+        assert "4.17% too long" in dialog.message.text()
+        assert "16.8 mm" in dialog.message.text()
+        assert dialog.use.isEnabled() and not dialog.grab().isNull()
+        assert dialog.message.heightForWidth(dialog.message.width()) <= dialog.message.height()
+        dialog.use.click()
+        return dialog.result()
+
+    monkeypatch.setattr(PrintSizeDialog, "exec", enter_measurements)
+    target.measure.click()
+    assert target.value() == Board().measured(216, 144, 0.5)
+    assert window.board == Board()
+    target.reject()
+    assert window.board == Board()
+    large = PrintSizeDialog(window, Board("checkerboard", 10, 7, 25))
+    large.width_mm.setValue(260)
+    large.height_mm.setValue(182)
+    assert "too short" in large.message.text() and large.measured.square_mm == 26
+    assert "marker" not in large.message.text()
+
+
+def test_retry_small_markers_keeps_exclusions_and_cycles_recovered_photos(
+    desktop, samples, monkeypatch
+):
+    _, window, wait = desktop
+    detect_files = gui.detect_files
+
+    def tiny_boards(paths, board, progress, **kwargs):
+        views = detect_files(paths, board, progress, **kwargs)
+        for i in [1, 3]:
+            if kwargs.get("recover_markers"):
+                views[i].quality["recovered"] = "Small markers"
+            else:
+                views[i].quality["retry_markers"] = True
+                views[i].problem = "Only 4 corners found."
+        return views
+
+    monkeypatch.setattr(gui, "detect_files", tiny_boards)
+    window.import_paths(samples[:4])
+    wait()
+    sidebar = window.sidebar
+    sidebar.table.item(0, 0).setCheckState(Qt.Unchecked)
+    assert window.exclusions() == {0}
+    assert sidebar.recovery.isVisible() and sidebar.recovery.text() == "Retry small markers (2)"
+    sidebar.recovery.click()
+    wait()
+    assert window.settings.recover_markers and window.exclusions() == {0}
+    assert sidebar.recovery.text() == "Review recovered photos (2)"
+    sidebar.table.selectRow(0)
+    for expected in [1, 3, 1]:
+        sidebar.recovery.click()
+        assert sidebar.table.currentRow() == expected
+        assert window.workspace.image.mode.currentText() == "Corners"
+        assert window.exclusions() == {0}
+        canvas = window.workspace.image.canvas
+        assert not canvas.grab().isNull()
+        assert canvas.zoom >= 1
+        origin = canvas.origin()
+        pixels = (canvas.view.pixels + 0.5) * canvas.scale() + [origin.x(), origin.y()]
+        assert (pixels >= 0).all() and (pixels < [canvas.width(), canvas.height()]).all()
+        assert "Review recovered" in window.workspace.diagnostics.blank.text()
+    window.configure(replace(window.settings, recover_markers=False))
+    wait()
+    assert sidebar.recovery.text() == "Retry small markers (2)"
+    assert window.exclusions() == {0}
+
+
+def test_independent_validation_does_not_replace_active_fit(desktop, samples, monkeypatch):
+    app, window, wait = desktop
+    window.import_paths(samples[:9])
+    wait()
+    assert not window.validation_action.isEnabled()
+    window.run_calibration()
+    wait()
+    assert window.validation_action.isEnabled()
+    fit = window.fit
+    results = []
+
+    def inspect_dialog(dialog):
+        results.append(dialog.result)
+        assert not dialog.grab().isNull()
+
+    monkeypatch.setattr(
+        "focalbench.ui.window.QFileDialog.getOpenFileNames",
+        lambda *_: (list(map(str, samples[9:])), ""),
+    )
+    monkeypatch.setattr("focalbench.ui.window.ValidationDialog.exec", inspect_dialog)
+    window.validation_action.trigger()
+    wait()
+    assert window.fit is fit and len(window.views) == 9
+    assert len(results[0]["views"]) == 3 and results[0]["rms_px"] < 0.25
+    assert window.review.outcome == results[0]["assessment"] == fit.diagnostics["assessment"]
+    assert window.review.status.toolTip().splitlines() == results[0]["assessment"]["issues"]
+    window.show_review()
+    window.review.tabs.setCurrentIndex(2)
+    window.review.choice.setCurrentIndex(2)
+    assert window.review.canvas.observations.sum() == results[0]["corners"]
+    assert window.review.values[-1][1].text() == str(
+        results[0]["local_errors"]["highest"]["points"]
+    )
+    window.review.show_error_map()
+    assert window.review.choice.currentIndex() == 3
+    assert window.review.canvas.observations.sum() == results[0]["crossfit"]["corners"]
+    assert "Separate" in window.review.canvas.legend
+    assert window.review.report.isVisible()
+    assert window.badge.text() == "Needs review"
+    assert window.badge.objectName() == "warning"
+    window.explain_errors()
+    app.processEvents()
+    bars = window.review.guide.findChildren(QProgressBar, "withinLimit")
+    assert len(bars) == 3
+    for bar, data in zip(
+        bars,
+        (window.review.canvas.train, results[0]["support"], results[0]["crossfit_support"]),
+    ):
+        assert bar.maximum() == data["points"]
+        assert bar.value() == data["points"] - data["points_over_limit"]
+    actions = {b.text(): b for b in window.review.guide.findChildren(QPushButton)}
+    actions["See error map"].click()
+    assert window.review.choice.currentIndex() == 2
+    window.explain_errors()
+    actions["See separate corners"].click()
+    assert window.review.choice.currentIndex() == 3
+    app.processEvents()
+    canvas = window.review.canvas
+    assert len(canvas.targets) == results[0]["crossfit_support"]["occupied"]
+    opened = []
+
+    def inspect_cell(photo):
+        photo.show()
+        app.processEvents()
+        opened.append(
+            (photo.canvas.view.path, photo.canvas.focus_point, photo.method.currentIndex())
+        )
+        photo.close()
+
+    monkeypatch.setattr("focalbench.ui.review.ValidationPhoto.exec", inspect_cell)
+    (i, j), (_, view, point) = next(iter(canvas.targets.items()))
+    rect = canvas.rect_px
+    pos = rect.topLeft() + QPointF((j + 0.5) * rect.width() / 12, (i + 0.5) * rect.height() / 8)
+    QTest.mouseClick(canvas, Qt.LeftButton, pos=pos.toPoint())
+    assert opened == [(samples[9 + view], point, 1)]
+    assert window.review.action.text() == "Inspect highest P95 cell"
+    window.review.action.click()
+    i, j = np.unravel_index(np.nanargmax(canvas.field), canvas.field.shape)
+    _, view, point = canvas.targets[i, j]
+    assert opened[-1] == (samples[9 + view], point, 1)
+    assert window.fit is fit
+
+
+def test_sample_checks_new_poses_without_a_file_dialog_and_preserves_fit(desktop, monkeypatch):
+    app, window, wait = desktop
+    reports = []
+    monkeypatch.setattr(
+        QFileDialog, "getOpenFileNames", lambda *_: pytest.fail("Unexpected file chooser")
+    )
+    monkeypatch.setattr(
+        "focalbench.ui.window.ValidationDialog.exec",
+        lambda dialog: reports.append((dialog.windowTitle(), dialog.result)),
+    )
+    window.sample()
+    wait()
+    fit = window.fit
+    assert window.is_demo and len(fit.views) == 12
+    window.workspace.summary.explain.click()
+    app.processEvents()
+    guide = window.review.guide
+    assert window.review.validate.text() == "Test sample photos"
+    button = next(
+        b for b in guide.findChildren(QPushButton) if b.text() == window.review.validate.text()
+    )
+    button.click()
+    wait()
+    title, check = reports[0]
+    assert "synthetic" in title and check["synthetic_sample"]
+    assert window.fit is fit and len(window.views) == 12
+    assert len(check["views"]) == check["independent_pose_groups"] == 8
+    assert not check["skipped"]
+    assert all(check["support"]["corner_counts"])
+    assert all(check["crossfit_support"]["corner_counts"])
+    # A subpixel tolerance allows for JPEG and corner localization differences.
+    assert check["rms_px"] < 0.25 and check["crossfit"]["rms_px"] < 0.4
+    assert not check["assessment"]["meets_checks"]  # training lacks corner coverage
+    paths = list(window.validation_paths)
+    assert all(path.is_file() for path in paths)
+    assert not set(paths).intersection(v.path for v in window.views)
+    window.review.report.click()
+    assert reports[1][1] is check
+    # A tight limit exercises the direct link even on a different detector build.
+    fit.settings = replace(fit.settings, tolerance_px=0.01)
+    window.review.display(fit)
+    opened = []
+    monkeypatch.setattr(
+        window.review,
+        "inspect_cell",
+        lambda index, point, separate: opened.append((index, point, separate)),
+    )
+    next(b for b in guide.findChildren(QPushButton) if b.text() == "Inspect flagged area").click()
+    ((index, point, separate),) = opened
+    assert separate
+    area = check["crossfit_support"]
+    highest = np.nanargmax([area["p95_px"], *area["corner_p95_px"]])
+    misses = []
+    for i, row in enumerate(check["views"]):
+        errors = np.linalg.norm(row["crossfit_residual_measured_minus_projected_px"], axis=1)
+        for j, (x, y) in enumerate((np.asarray(row["measured_px"]) + 0.5) / fit.size):
+            if [
+                True,
+                x < 0.1 and y < 0.1,
+                x >= 0.9 and y < 0.1,
+                x < 0.1 and y >= 0.9,
+                x >= 0.9 and y >= 0.9,
+            ][highest]:
+                misses.append((errors[j], i, j))
+    assert (index, point) == max(misses)[1:]
+    window.new()
+    assert not window.validation_paths and window.validation_dir is None
+    assert window.review.validate.text() == "Validate photos…"
+
+
+def test_error_guide_navigates_to_actual_corner_and_keeps_exclusions(desktop, samples):
+    app, window, wait = desktop
+    window.resize(980, 650)
+    window.configure(Settings(mode="precision", samples=10, spline_cells=3, folds=3))
+    window.import_paths(samples)
+    wait()
+    window.sidebar.table.item(0, 0).setCheckState(Qt.Unchecked)
+    window.solve.click()
+    wait()
+    fit, panel = window.fit, window.workspace
+    assert fit.settings.mode == "precision"
+    assert fit.diagnostics["selection"]["selected"]
+    assert panel.summary.metrics[2].text() == f"{np.percentile(fit.errors, 95):.3f} px"
+    assert panel.summary.metrics[3].text() == f"{fit.errors.max():.3f} px"
+    worst = fit.diagnostics["errors"]["largest"]
+    panel.summary.explain.click()
+    app.processEvents()
+    guide = window.review.guide
+    assert guide.isVisible() and guide.verticalScrollBar().value() == 0
+    assert guide.horizontalScrollBar().maximum() == 0
+    labels = "\n".join(w.text() for w in guide.findChildren(QLabel))
+    assert worst["image"] in labels and "Root mean square" in labels
+    assert "95% within" in labels and "Next step" in labels
+    picker = next(
+        c
+        for c in guide.findChildren(QComboBox)
+        if c.accessibleName().startswith("Choose an example")
+    )
+    diagram = guide.findChild(GapDiagram)
+    for option, percentile in [(1, 95), (2, 50)]:
+        picker.setCurrentIndex(option)
+        app.processEvents()
+        # A percentile interpolates adjacent values. The inspection must open
+        # the nearest actual measured corner with its original signed vector.
+        target = np.percentile(fit.errors, percentile)
+        flat = int(np.argmin(abs(fit.errors - target)))
+        expected = np.vstack(fit.residuals)[flat]
+        np.testing.assert_array_equal(diagram.delta, expected)
+        assert diagram.isVisible() and not diagram.grab().isNull()
+        next(
+            b for b in guide.findChildren(QPushButton) if b.text() == "Inspect this corner"
+        ).click()
+        app.processEvents()
+        canvas = panel.image.canvas
+        assert canvas.focus_point is not None and canvas.mode == "Residuals"
+        np.testing.assert_array_equal(canvas.offsets[canvas.focus_point], expected)
+        panel.summary.explain.click()
+        app.processEvents()
+    picker.setCurrentIndex(0)
+    next(b for b in guide.findChildren(QPushButton) if b.text() == "Inspect largest miss").click()
+    app.processEvents()
+    canvas = panel.image.canvas
+    assert panel.isVisible() and canvas.mode == "Residuals"
+    assert canvas.view.path.name == worst["image"]
+    assert window.sidebar.table.currentRow() == worst["view_index"] + 1
+    assert canvas.focus_point == worst["point_index"] and canvas.zoom > 1
+    assert "Double-click to reset" in panel.image.caption.text()
+    assert int(canvas.view.ids[canvas.focus_point]) == worst["corner_id"]
+    origin = canvas.origin()
+    center = (np.array(worst["measured_px"]) + 0.5) * canvas.scale() + [origin.x(), origin.y()]
+    # The pixel-to-screen transform puts the selected pixel at the exact center.
+    np.testing.assert_allclose(center, [canvas.width() / 2, canvas.height() / 2], atol=1e-8, rtol=0)
+    QTest.mouseDClick(canvas, Qt.LeftButton)
+    assert canvas.zoom == 1 and canvas.focus_point is None
+    assert "RMS" in panel.image.caption.text()
+    panel.diagnostics.tabs.setCurrentIndex(1)
+    panel.diagnostics.by_area.click()
+    app.processEvents()
+    assert panel.diagnostics.chart.by_area
+    assert not panel.diagnostics.chart.grab().isNull()
+    assert len(panel.diagnostics.chart.hits) == len(fit.diagnostics["errors"]["pose_means_12x8"])
+    assert 0 not in window.sidebar.checked() and window.fit is fit
+
+
+def test_explanations_use_the_selected_area_for_the_limit_and_photo_action(
+    desktop, sample_fit, monkeypatch
+):
+    from focalbench.grid import cell_indices
+
+    app, window, _ = desktop
+    region = (0.3, 0.35, 0.7, 0.65)
+    residuals = []
+    hits = []
+    for i, view in enumerate(sample_fit.views):
+        inside = cell_indices(view.pixels, sample_fit.size, region) >= 0
+        # The largest miss overall is outside the area. Every crossing
+        # inside is within the limit, including ones exactly on the limit.
+        residuals.append(np.column_stack((np.where(inside, 0.5, 5.0), np.zeros(len(inside)))))
+        hits.extend((i, int(j)) for j in np.flatnonzero(inside))
+    fit = replace(
+        sample_fit, settings=replace(sample_fit.settings, region=region), residuals=residuals
+    )
+    window.review.display(fit)
+    guide = window.review.guide
+    bar = guide.findChild(QProgressBar, "withinLimit")
+    assert bar.value() == bar.maximum() == len(hits)
+    assert not any(b.text() == "Inspect worst in area" for b in guide.findChildren(QPushButton))
+    for i, j in hits:
+        residuals[i][j, 0] = 0.8
+    residuals[i][j, 0] = 1.5
+    window.review.display(fit)
+    app.processEvents()
+    assert guide.findChild(QProgressBar, "withinLimit").value() == 0
+    inspect = next(
+        b for b in guide.findChildren(QPushButton) if b.text() == "Inspect worst in area"
+    )
+    clicked = []
+    monkeypatch.setattr(window, "inspect_residuals", lambda *args: clicked.append(args))
+    inspect.click()
+    assert clicked == [hits[-1]]
+
+
+def test_inspect_fitted_corner_opens_its_miss_even_with_a_larger_one_elsewhere(
+    desktop, sample_fit, monkeypatch
+):
+    app, window, _ = desktop
+    # One point in the top left, plus a larger isolated miss in the center.
+    # Both are below 5% of observations, so only the top-left P95 fails.
+    residuals = [np.zeros_like(v.pixels) for v in sample_fit.views]
+    views = [replace(v, pixels=np.full_like(v.pixels, 300.0)) for v in sample_fit.views]
+    views[0].pixels[1] = [5.0, 5.0]
+    residuals[0][1] = [0.8, 0.0]
+    residuals[1][0] = [0.0, 5.0]
+    fit = replace(sample_fit, views=views, residuals=residuals)
+    window.review.display(fit)
+    app.processEvents()
+    guide = window.review.guide
+    assert any(
+        "top left P95 is 0.8000 px (1 point)" in w.text() for w in guide.findChildren(QLabel)
+    )
+    clicked = []
+    monkeypatch.setattr(window, "inspect_residuals", lambda *args: clicked.append(args))
+    next(b for b in guide.findChildren(QPushButton) if b.text() == "Inspect worst in area").click()
+    assert clicked == [(0, 1)]
+
+
+def test_flex_review_opens_flagged_photos_in_severity_order_after_exclusions(desktop, samples):
+    app, window, wait = desktop
+    window.resize(980, 650)
+    window.detect_set(Board(), Settings(), samples, {0, 3}, auto=True)
+    wait()
+    fit = window.fit
+    # Inject the advisory only. The numerical test covers actual deformed boards.
+    fit.diagnostics["errors"]["possible_flex"] = [
+        {
+            "image": fit.views[i].path.name,
+            "view_index": i,
+            "rigid_rms_px": rms,
+            "flexible_rms_px": 0.25,
+        }
+        for i, rms in [(0, 1.3), (3, 2.5)]
+    ]
+    window.review.display(fit)
+    window.explain_errors()
+    app.processEvents()
+    guide = window.review.guide
+    choice = guide.findChild(QComboBox)
+    inspect = next(b for b in guide.findChildren(QPushButton) if b.text() == "Inspect photo")
+    assert choice.count() == 2 and guide.horizontalScrollBar().maximum() == 0
+    for index, original in enumerate([5, 1]):
+        choice.setCurrentIndex(index)
+        assert choice.toolTip() == f"Photo {original + 1}  ·  {samples[original].name}"
+        inspect.click()
+        app.processEvents()
+        image = window.workspace.image.canvas
+        assert image.mode == "Residuals" and image.view.path == samples[original]
+        assert image.focus_point is None and image.zoom == 1
+        assert window.fit is fit and window.exclusions() == {0, 3}
+        window.explain_errors()
+
+
+def test_validation_photo_shows_both_predictions_and_skips_reused_photo(
+    desktop, samples, monkeypatch
+):
+    from focalbench.files import report
+    from focalbench.ui.dialogs import ValidationDialog
+    from focalbench.ui.image import ValidationPhoto
+    from focalbench.validation import validate
+
+    app, window, wait = desktop
+    window.configure(Settings(deformation="quadratic"))
+    window.import_paths(samples[:9])
+    wait()
+    window.run_calibration()
+    wait()
+    assert window.flat_action.isEnabled()
+    fit = window.fit
+    tabs = window.workspace.diagnostics.tabs
+    tabs.setCurrentIndex(7)
+    app.processEvents()
+    assert not window.workspace.diagnostics.chart.grab().isNull()
+    assert len(window.workspace.diagnostics.chart.hits) == 600
+    window.validation_paths = [samples[1], *samples[9:]]
+    data = validate(report(fit), window.validation_paths, board=fit.board)
+    assert not data["frozen_shape"]
+    dialog = ValidationDialog(window, data)
+    dialog.show()
+    app.processEvents()
+    assert dialog.inspect.isEnabled()
+    dialog.photos.selectRow(3)
+    assert not dialog.inspect.isEnabled()
+    dialog.photos.selectRow(0)
+    inspected = []
+
+    def inspect(photo):
+        photo.show()
+        app.processEvents()
+        inspected.append(photo.canvas.view.path)
+        for index, key in enumerate(("rms_px", "crossfit_rms_px")):
+            photo.method.setCurrentIndex(index)
+            distances = np.linalg.norm(photo.canvas.offsets, axis=1)
+            assert photo.canvas.focus_point == np.argmax(distances)
+            assert np.sqrt(np.mean(distances**2)) == pytest.approx(data["views"][0][key])
+            assert not photo.grab().isNull()
+        photo.accept()
+
+    monkeypatch.setattr(ValidationPhoto, "exec", inspect)
+    dialog.inspect.click()
+    assert inspected == [samples[9]] and window.fit is fit
+    dialog.close()
+    window.invalidate()
+    assert not window.validation_paths and not window.flat_action.isEnabled()
+
+
+def _until(app, condition):
+    deadline = time.monotonic() + 20
+    while not condition() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.005)
+    app.processEvents()
+    assert condition()
+
+
+def test_workflow_modes_quality_and_invalidating_results(desktop, samples):
+    from dataclasses import replace
+
+    app, window, wait = desktop
+    window.configure(replace(window.settings, samples=10))
+    assert window.mode.currentData() == "automatic"
+    window.import_paths(samples)
+    wait()
+    window.run_calibration()
+    wait()
+    assert {"guide", "selection", "stability"} <= window.fit.diagnostics.keys()
+    window.quality_button.click()
+    assert window.pages.currentWidget() is window.review
+    review = window.review
+    for index in range(review.tabs.count()):
+        review.tabs.setCurrentIndex(index)
+        app.processEvents()
+        assert not review.grab().isNull()
+    review.tabs.setCurrentIndex(0)
+    review.choice.setCurrentIndex(1)
+    assert review.canvas.overlay is not None
+    review.overlay.setChecked(False)
+    assert review.canvas.overlay is None
+    review.tabs.setCurrentIndex(1)
+    assert review.canvas.field.shape == (30, 40)
+    window.mode.setCurrentIndex(window.mode.findData("research"))
+    assert window.fit is None and not window.quality_button.isEnabled()
+    assert review.fit is None and window.pages.currentWidget() is window.workspace
+    assert review.canvas.field is None and review.comparison.chosen is None
+    assert review.comparison.models.rowCount() == 0 and not review.comparison.use.isEnabled()
+    settings = replace(
+        window.settings,
+        model="spline",
+        spline_cells=4,
+        deformation="shared",
+        weighted=True,
+        refine=True,
+    )
+    window.configure(settings)
+    wait()
+    assert all(v.raw_pixels is not None for v in window.views)
+    window.run_calibration()
+    wait()
+    assert "comparison" in window.fit.diagnostics
+    assert any(
+        c["model"] == "stereographic" for c in window.fit.diagnostics["comparison"]["candidates"]
+    )
+    assert window.fit.bows_mm is not None and window.fit.spline is not None
+    assert not window.yaml_action.isEnabled()
+    for i in (7, 8):
+        tabs = window.workspace.diagnostics.tabs
+        assert tabs.isTabVisible(i)
+        tabs.setCurrentIndex(i)
+        app.processEvents()
+        assert not window.workspace.diagnostics.grab().isNull()
+        assert window.workspace.diagnostics.chart.hits
+    for i in (6, 7):
+        image = window.workspace.image
+        image.mode.setCurrentIndex(i)
+        app.processEvents()
+        assert not image.grab().isNull()
+    window.show_review()
+    review.tabs.setCurrentIndex(3)
+    assert review.comparison.bench.isVisible()
+    window.fit_choice({"model": "pinhole", "fixed": ["k3"]})
+    wait()
+    assert window.settings.mode == "professional"
+    assert window.fit.spline is None and window.fit.settings.fixed == ("k3",)
+
+
+def test_reference_options_and_benchmark_render(desktop, monkeypatch):
+    from focalbench.ui.benchmark import BenchmarkDialog, BenchmarkResults
+    from focalbench.ui.dialogs import ReferenceDialog
+
+    app, window, wait = desktop
+    check = ReferenceDialog(window, Board())
+    assert not check.apply.isEnabled()
+    check.distance.setValue(190.123)
+    assert check.apply.isEnabled()
+    check.first.setValue(check.second.value())
+    assert not check.apply.isEnabled()
+    check.reject()
+    out = []
+
+    def options(dialog):
+        dialog.trials.setValue(1)
+        return 1
+
+    def results(dialog):
+        out.append(dialog.result)
+        dialog.show()
+        app.processEvents()
+        tabs = dialog.findChild(QTabWidget)
+        assert tabs.count() == 4
+        for i in range(tabs.count()):
+            tabs.setCurrentIndex(i)
+            app.processEvents()
+            assert not dialog.grab().isNull()
+        assert any("Gap measures" in w.text() for w in dialog.findChildren(QLabel))
+        dialog.accept()
+
+    monkeypatch.setattr(BenchmarkDialog, "exec", options)
+    monkeypatch.setattr(BenchmarkResults, "exec", results)
+    window.benchmark()
+    wait()
+    assert out[0]["scenario"]["trials"] == 1 and window.fit is None
+
+
+@pytest.mark.parametrize("package", ["FLATPAK_ID", "APPIMAGE", None])
+def test_capture_uses_pictures_only_for_packaged_launches(desktop, monkeypatch, tmp_path, package):
+    from focalbench.ui import capture
+
+    app, window, _ = desktop
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FLATPAK_ID", raising=False)
+    monkeypatch.delenv("APPIMAGE", raising=False)
+    pictures = tmp_path / "Pictures"
+    if package == "FLATPAK_ID":
+        (pictures / "FocalBench").mkdir(parents=True)
+    monkeypatch.setattr(capture.QStandardPaths, "writableLocation", lambda _: str(pictures))
+    if package:
+        monkeypatch.setenv(package, "FocalBench")
+    dialog = capture.CaptureDialog(window)
+    expected = pictures / "FocalBench" if package else tmp_path / "captures"
+    assert dialog.destination.parent == expected
+    assert not dialog.destination.exists()
+    assert app.desktopFileName() == "io.github.dd2912.FocalBench"
+
+
+def test_flatpak_keeps_captures_in_app_data_without_pictures(tmp_path, monkeypatch):
+    from focalbench.ui import capture
+
+    paths = capture.QStandardPaths
+    locations = {paths.PicturesLocation: tmp_path / "Pictures", paths.AppDataLocation: tmp_path}
+    monkeypatch.setattr(paths, "writableLocation", lambda location: str(locations[location]))
+    monkeypatch.setenv("FLATPAK_ID", "io.github.dd2912.FocalBench")
+    assert capture._capture_folder() == tmp_path / "captures"
+
+
+def test_replay_capture_and_replanning(desktop, samples, tmp_path):
+    from focalbench.ui.capture import CaptureDialog
+
+    app, window, _ = desktop
+    dialog = CaptureDialog(window)
+    dialog.destination = tmp_path / "snapshots"
+    dialog.show()
+    try:
+        dialog.open_source(samples)
+        assert not dialog.auto.isEnabled()
+        for i in range(4):
+            _until(app, lambda: dialog.next.isEnabled() and dialog.planner is None)
+            assert dialog.snap.isEnabled()
+            dialog.snap.click()
+            assert len(dialog.saved) == i + 1 and not dialog.snap.isEnabled()
+            if i < 3:
+                dialog.next.click()
+        _until(app, lambda: dialog.planner is None)
+        assert dialog.shots and dialog.plan_fit and dialog.preview.overlay is not None
+        goal = dialog.plan_fit.settings.region, dialog.shots[0]["zone"]
+        assert dialog.preview.corner == dialog.corner == goal
+        assert dialog.image_size == dialog.plan_fit.size and dialog.size().isValid()
+        dialog.outline.setChecked(False)
+        assert dialog.preview.overlay is None and dialog.preview.corner is None
+        assert dialog.corner == goal
+        dialog.outline.setChecked(True)
+        assert dialog.preview.corner == goal
+        assert not dialog.grab().isNull()
+        assert len(list(dialog.destination.glob("*.png"))) == 4
+    finally:
+        dialog.accept()
+        _until(app, lambda: dialog.source is None and dialog.planner is None)
+    assert dialog.result() == 1 and not dialog.isVisible()
+
+
+@pytest.fixture
+def planned_corner():
+    from pathlib import Path
+    from runpy import run_path
+
+    from focalbench.guidance import plan_views
+
+    simulation = run_path(str(Path(__file__).parents[1] / "scripts" / "check_guidance.py"))
+    fit, k, d = simulation["setup"]((640, 480), 1, (0, 0, 0, 0, 0))
+    shots = sorted(plan_views(fit, attempts=64)["suggestions"], key=lambda s: s["zone"])
+    _, frame = next(simulation["render_poses"](fit, k, d, shots))
+    return fit, shots, frame
+
+
+def test_replay_marks_the_measured_box_and_updates_when_retargeted(
+    desktop, tmp_path, planned_corner
+):
+    import cv2 as cv
+
+    from focalbench.ui.capture import CaptureDialog
+
+    app, window, _ = desktop
+    fit, shots, frame = planned_corner
+    shifted = cv.warpAffine(frame.image, np.float32([[1, 0, 9], [0, 1, 10]]), fit.size)
+    paths = [tmp_path / "empty.png", tmp_path / "filled.png"]
+    for path, image in zip(paths, (shifted, frame.image)):
+        assert cv.imwrite(str(path), image)
+    dialog = CaptureDialog(window)
+    dialog.plan_fit, dialog.shots = fit, shots
+    dialog.populate()
+    dialog.show()
+    try:
+        dialog.open_source(paths)
+        _until(app, lambda: dialog.next.isEnabled())
+        assert not dialog.preview.mirrored and not dialog.mirror.isVisible()
+        assert "Top left" in dialog.target.currentText()
+        assert dialog.badge.text() == "Box empty"
+        assert "top left" in dialog.message.text() and "up" in dialog.message.text()
+        assert dialog.snap.isEnabled() and not dialog.auto.isEnabled()
+        dialog.next.click()
+        _until(app, lambda: dialog.next.isEnabled())
+        assert dialog.badge.text() == "1 point in box"
+        assert not dialog.grab().isNull()
+        dialog.target.setCurrentIndex(1)
+        assert dialog.badge.text() == "Box empty" and dialog.preview.corner[1] == 1
+        dialog.target.setCurrentIndex(0)
+        assert dialog.badge.text() == "1 point in box" and not dialog.saved
+        dialog.start.click()
+        _until(app, lambda: dialog.source is None)
+        assert dialog.preview.mirrored and dialog.mirror.isVisible()
+        assert "Top right" in dialog.target.currentText()
+    finally:
+        dialog.reject()
+        _until(app, lambda: dialog.source is None)
+
+
+def test_mirrored_live_view_flips_guide_and_directions_but_preserves_save(
+    desktop, tmp_path, monkeypatch, planned_corner
+):
+    import cv2 as cv
+    from PySide6.QtGui import QImage
+
+    from focalbench.ui.capture import CaptureDialog
+
+    app, window, _ = desktop
+    fit, shots, frame = planned_corner
+    # Leave the top-left corner box empty by a few pixels on both axes.
+    shifted = cv.warpAffine(frame.image, np.float32([[1, 0, 12], [0, 1, 10]]), fit.size)
+    image = cv.cvtColor(shifted, cv.COLOR_GRAY2BGR)
+    image[-65:-10, 18:70] = (0, 0, 255)  # Red patch on the camera's left.
+    original = image.copy()
+    device = Mock()
+    device.read.return_value = (True, image)
+    device.isOpened.return_value = True
+    monkeypatch.setattr("focalbench.ui.capture.cv.VideoCapture", Mock(return_value=device))
+    dialog = CaptureDialog(window)
+    dialog.destination = tmp_path
+    dialog.plan_fit, dialog.shots = fit, shots
+    dialog.populate()
+    dialog.show()
+
+    def rendered():
+        app.processEvents()
+        photo = dialog.preview.grab().toImage().convertToFormat(QImage.Format_RGBA8888)
+        pixels = np.frombuffer(photo.constBits(), np.uint8).reshape(photo.height(), -1, 4)
+        return pixels[:, :, :3].copy()
+
+    try:
+        dialog.start.click()
+        _until(app, lambda: dialog.snap.isEnabled())
+        assert dialog.mirror.isChecked() and dialog.preview.mirrored
+        assert "Top right" in dialog.target.currentText() and "Roll -" in dialog.pose.text()
+        assert "Top right in the preview is top left" in dialog.orientation.text()
+        assert "top right" in dialog.message.text() and "px right" in dialog.message.text()
+        assert dialog.badge.text() == "Box empty"
+        goal, corner = dialog.goal, dialog.corner
+        mirrored = rendered()
+        dialog.mirror.click()
+        assert not dialog.preview.mirrored and dialog.goal is goal and dialog.corner == corner
+        assert "matches saved photos" in dialog.orientation.text()
+        assert "Top left" in dialog.target.currentText() and "Roll -" not in dialog.pose.text()
+        assert "top left" in dialog.message.text() and "px left" in dialog.message.text()
+        direct = rendered()
+        # Compare the composited preview, including printed markers, dots and outline.
+        # Antialiasing and fractional device scaling can round edge pixels differently.
+        assert np.mean(np.abs(mirrored[:, ::-1].astype(float) - direct)) < 2.0
+        red = (mirrored[:, :, 0] > 240) & (mirrored[:, :, 1] < 5)
+        assert red.any() and np.nonzero(red)[1].min() > mirrored.shape[1] / 2
+        dialog.mirror.click()
+        dialog.snap.click()
+        assert len(dialog.saved) == 1
+        np.testing.assert_array_equal(cv.imread(str(dialog.saved[0])), original)
+        np.testing.assert_array_equal(image, original)
+        dialog.mirror.click()
+    finally:
+        dialog.reject()
+        _until(app, lambda: dialog.source is None)
+    reopened = CaptureDialog(window)
+    assert not reopened.mirror.isChecked() and not reopened.preview.mirrored
+    reopened.reject()
+
+
+def test_device_capture_is_opt_in_and_auto_save_is_duplicate_safe(desktop, tmp_path, monkeypatch):
+    import cv2 as cv
+    import numpy as np
+
+    from focalbench.guidance import guide_target, starter
+    from focalbench.ui.capture import CaptureDialog
+
+    app, window, _ = desktop
+    board, size = Board(), (640, 480)
+    mesh, _ = guide_target(board, size, starter(board, size, 0), None)
+    pattern = board.render(80)
+    h, w = pattern.shape
+    transform = cv.getPerspectiveTransform(
+        np.float32([[0, 0], [w, 0], [w, h], [0, h]]),
+        np.float32([mesh[0, 0], mesh[0, -1], mesh[-1, -1], mesh[-1, 0]]),
+    )
+    image = cv.cvtColor(
+        cv.warpPerspective(pattern, transform, size, borderValue=255), cv.COLOR_GRAY2BGR
+    )
+    device = Mock()
+    device.read.return_value = (True, image)
+    device.isOpened.return_value = True
+    open_camera = Mock(return_value=device)
+    monkeypatch.setattr("focalbench.ui.capture.cv.VideoCapture", open_camera)
+    dialog = CaptureDialog(window)
+    dialog.destination = tmp_path
+    dialog.show()
+    open_camera.assert_not_called()
+    try:
+        dialog.auto.setChecked(True)
+        dialog.start.click()
+        _until(app, lambda: len(dialog.saved) == 1)
+        _until(app, lambda: "already saved" in dialog.message.text())
+        assert len(dialog.saved) == 1
+        np.testing.assert_array_equal(cv.imread(str(dialog.saved[0])), image)
+        dialog.start.click()
+        _until(app, lambda: dialog.source is None)
+        device.release.assert_called_once()
+        device.isOpened.return_value = False
+        dialog.start.click()
+        _until(app, lambda: dialog.source is None)
+        assert "unavailable" in dialog.message.text().lower()
+        assert device.release.call_count == 2
+    finally:
+        dialog.reject()
+        _until(app, lambda: dialog.source is None)
+
+
+def test_guide_matches_printed_charuco_dictionary_and_orientation(desktop):
+    import cv2 as cv
+    import numpy as np
+    from PySide6.QtGui import QImage, QPainter
+
+    from focalbench import detect
+    from focalbench.guidance import board_mesh
+    from focalbench.ui.review import draw_target
+
+    board = Board(dictionary="4X4_100", first_id=18, legacy=True)
+    # Render through the actual desktop painter and re-detect independently.
+    pitch, margin = 64, 36
+    w, h = board.columns * pitch + 2 * margin, board.rows * pitch + 2 * margin
+    image = QImage(w, h, QImage.Format_RGBA8888)
+    image.fill(QColor("white"))
+    painter = QPainter(image)
+    try:
+        draw_target(painter, board_mesh(board)[:, :, :2] * pitch / board.square_mm + margin, board)
+    finally:
+        painter.end()
+    pixels = np.frombuffer(image.constBits(), dtype=np.uint8).reshape(h, w, 4)
+    view = detect(cv.cvtColor(pixels, cv.COLOR_RGBA2GRAY), board)
+    assert view.usable and len(view.ids) == board.corner_count
+    expected = board.points(view.ids)[:, :2] * pitch / board.square_mm + margin - 0.5
+    # Rasterized line boundaries differ by at most a pixel from the geometric edge.
+    np.testing.assert_allclose(view.pixels, expected, atol=1)
+
+
+def test_comparison_shows_provisional_results_and_rejection_reasons(desktop, sample_fit):
+    from focalbench import solve
+
+    app, window, _ = desktop
+    cfg = Settings(mode="automatic", tolerance_px=0.001)
+    fit = solve(sample_fit.views, sample_fit.board, cfg)
+    pane = window.review.comparison
+    pane.display(fit)
+    app.processEvents()
+    assert "tolerance" in pane.report.text()
+    assert pane.models.item(pane.models.currentRow(), 4).text() == "Provisional"
+    assert "training points" in pane.folds.item(0, 2).toolTip()
+    rejected = next(i for i, row in enumerate(pane.data["candidates"]) if not row["eligible"])
+    pane.models.selectRow(rejected)
+    assert pane.detail.text() == pane.models.item(rejected, 4).toolTip()
+    assert not pane.use.isEnabled()

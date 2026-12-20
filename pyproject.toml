@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "focalbench"
+version = "0.2.0"
+description = "Offline camera calibration and visual diagnostics for planar targets"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["numpy>=1.24", "opencv-python-headless>=4.10,<5"]
+
+[project.optional-dependencies]
+gui = ["PySide6-Essentials>=6.6,<7"]
+test = ["pytest>=7"]
+dev = ["pytest>=7", "ruff>=0.9", "PySide6-Essentials>=6.6,<7"]
+
+[project.scripts]
+focalbench = "focalbench.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"focalbench.ui" = ["icons/*.svg"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100

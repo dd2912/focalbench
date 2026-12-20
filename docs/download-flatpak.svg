@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="148" height="54" viewBox="0 0 148 54">
+  <title>Download Flatpak for Linux x86-64</title>
+  <rect x=".5" y=".5" width="147" height="53" rx="9" fill="#192d40" stroke="#486175"/>
+  <path d="M22 16v15m-6-6 6 6 6-6M13 32v5h18v-5" fill="none"
+        stroke="#37e6c1" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <g font-family="DejaVu Sans, sans-serif">
+    <text x="42" y="23" font-size="14" font-weight="bold" fill="#fff">Linux</text>
+    <text x="42" y="40" font-size="12" fill="#c6d8e6">Flatpak · x64</text>
+  </g>
+</svg>
