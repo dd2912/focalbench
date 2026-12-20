@@ -1,12 +1,12 @@
 # FocalBench
 
-[![Download FocalBench for Windows x64 (ZIP)](docs/download-windows.svg)](https://github.com/dd2912/focalbench-dev/releases/download/v0.2.0/FocalBench-0.2.0-windows-x64.zip)
-[![Download FocalBench for macOS on Apple silicon (ZIP)](docs/download-macos-arm64.svg)](https://github.com/dd2912/focalbench-dev/releases/download/v0.2.0/FocalBench-0.2.0-macos-arm64.zip)
-[![Download FocalBench for macOS on Intel (ZIP)](docs/download-macos-intel.svg)](https://github.com/dd2912/focalbench-dev/releases/download/v0.2.0/FocalBench-0.2.0-macos-x86_64.zip)
-[![Download AppImage for Linux x86-64](docs/download-appimage.svg)](https://github.com/dd2912/focalbench-dev/releases/download/v0.2.0/FocalBench-0.2.0-x86_64.AppImage)
-[![Download Flatpak for Linux x86-64](docs/download-flatpak.svg)](https://github.com/dd2912/focalbench-dev/releases/download/v0.2.0/FocalBench-0.2.0-x86_64.flatpak)
+[![Download FocalBench for Windows x64 (ZIP)](docs/download-windows.svg)](https://github.com/dd2912/focalbench/releases/download/v0.2.0/FocalBench-0.2.0-windows-x64.zip)
+[![Download FocalBench for macOS on Apple silicon (ZIP)](docs/download-macos-arm64.svg)](https://github.com/dd2912/focalbench/releases/download/v0.2.0/FocalBench-0.2.0-macos-arm64.zip)
+[![Download FocalBench for macOS on Intel (ZIP)](docs/download-macos-intel.svg)](https://github.com/dd2912/focalbench/releases/download/v0.2.0/FocalBench-0.2.0-macos-x86_64.zip)
+[![Download AppImage for Linux x86-64](docs/download-appimage.svg)](https://github.com/dd2912/focalbench/releases/download/v0.2.0/FocalBench-0.2.0-x86_64.AppImage)
+[![Download Flatpak for Linux x86-64](docs/download-flatpak.svg)](https://github.com/dd2912/focalbench/releases/download/v0.2.0/FocalBench-0.2.0-x86_64.flatpak)
 
-[Release v0.2.0](https://github.com/dd2912/focalbench-dev/releases/tag/v0.2.0) · [Installation instructions](#install-focalbench) · [Run from source](#run-the-sample)
+[Release v0.2.0](https://github.com/dd2912/focalbench/releases/tag/v0.2.0) · [Installation instructions](#install-focalbench) · [Run from source](#run-the-sample)
 
 Calibrate a camera from ChArUco or checkerboard photos. Follow a live capture guide, inspect poses in 3D, compare lens models and check the result on separate images. Processing stays on your machine.
 
@@ -174,24 +174,7 @@ flatpak install --user flathub org.freedesktop.Platform//25.08 org.freedesktop.S
 
 From the repository root, run `./scripts/build_linux.sh` to build both packages. Use `./scripts/build_linux.sh appimage` or `./scripts/build_linux.sh flatpak` to build just one. The script downloads dependencies, builds a fresh wheel, checks the version and renders the GUI offscreen. It writes unsigned packages to `dist/` without installing or publishing them. Open a terminal in `dist/` to use the launch commands above.
 
-## Build with GitHub Actions
-
-1. Open [Build desktop packages](https://github.com/dd2912/focalbench-dev/actions/workflows/desktop.yml) under **Actions**. You need write access to start a run.
-2. Click **Run workflow**, select `main` and choose a package or `all`. Click **Run workflow** again.
-3. Open the run and download individual files from **Artifacts** on its summary page. Each job checks that the app can render a window offscreen. Test live capture separately on the target machine.
-
-The workflow runs only on request. Artifacts expire after three days. This leaves published releases and the download buttons unchanged. Private runs use GitHub Actions minutes and storage.
-
-For a single build, choose `windows`, `macos-arm64` (Apple silicon), `macos-intel`, `appimage` or `flatpak`. Follow the [installation instructions](#install-focalbench) for the downloaded package.
-
-Alternatively, from a checkout with the GitHub CLI authenticated, run
-
-```sh
-gh workflow run desktop.yml --ref main -f target=all
-gh run list --workflow desktop.yml
-```
-
-### Build locally on Windows or macOS
+## Build locally on Windows or macOS
 
 Use a fresh Python 3.12 environment on the target system. From the project root on Windows x64, run in PowerShell
 
