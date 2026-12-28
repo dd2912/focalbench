@@ -1,5 +1,7 @@
 """Image list, welcome screen and linked panes."""
 
+from collections import Counter
+
 from PySide6.QtCore import QPointF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
@@ -7,12 +9,16 @@ from PySide6.QtWidgets import (
     QFrame,
     QHeaderView,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QWidget,
 )
 
+from ..calibration import MIN_VIEWS, distinct_detections
+from ..quality import CORNERS, checklist_sections
 from .charts import Diagnostics, Summary
+from .coverage import PhotoCoverage
 from .dialogs import MODELS
 from .image import ImagePanel
 from .scene import ScenePanel
@@ -106,6 +112,77 @@ class Welcome(QWidget):
         )
 
 
+class FitReview(QFrame):
+    """Always show what's left to check, even after a successful fit."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.setObjectName("footer")
+        self.window = window
+        layout = box(self, margin=(10, 8, 10, 8), gap=3)
+        line = box(row=True)
+        line.addWidget(label("QUALITY", "caps"))
+        line.addStretch()
+        self.checks = button("", lambda: window.open_quality(4, checklist=True), role="link")
+        line.addWidget(self.checks)
+        layout.addLayout(line)
+        self.guide = button("", lambda: window.open_quality(0), role="checkRow")
+        self.shift = button("", lambda: window.open_quality(1, choice=0), role="checkRow")
+        self.validation = button("", self.check_photos, role="checkRow")
+        for action in (self.guide, self.shift, self.validation):
+            layout.addWidget(action)
+        self.hide()
+
+    def check_photos(self):
+        if self.window.fit and "validation" in self.window.fit.diagnostics:
+            self.window.open_quality(2)
+            self.window.review.show_error_map()
+        else:
+            self.window.validate_photos()
+
+    def display(self, fit):
+        self.setVisible(fit is not None)
+        if fit is None:
+            return
+        review = self.window.review
+        self.checks.setText(review.status.text())
+        self.checks.setToolTip(review.status.toolTip())
+        train = review.canvas.train
+        stability = fit.diagnostics.get("stability")
+        result = fit.diagnostics.get("validation")
+        issues = checklist_sections(fit.settings, train, result, stability)
+        corners = sum(n > 0 for n in train["corner_counts"])
+        self.guide.setText(f"Capture guide    {corners} / 4 corners")
+        self.guide.setToolTip("Review suggested poses for the working area.")
+        if stability:
+            self.shift.setText(f"Peak shift    {stability['peak_px']:.3f} px")
+            self.shift.setToolTip(
+                f"Limit {fit.settings.tolerance_px:g} px. Inspect the stability map."
+            )
+        else:
+            self.shift.setText("Check stability")
+            self.shift.setToolTip("Resample your photos to see how much the estimated rays move.")
+        if result:
+            self.validation.setText(f"New photos    {result['rms_px']:.3f} px RMS")
+            self.validation.setToolTip("Inspect prediction errors on the validation photos.")
+        else:
+            self.validation.setText(review.validate.text())
+            self.validation.setToolTip("Check the frozen camera on photos kept out of calibration.")
+        for row, alerts in (
+            (self.guide, issues["training_coverage"]),
+            (self.shift, issues["stability"] if stability else []),
+            (
+                self.validation,
+                issues["validation_coverage"] + issues["validation_error"] if result else [],
+            ),
+        ):
+            if alerts:
+                row.setToolTip("\n".join([*alerts, row.toolTip()]))
+            row.setProperty("attention", bool(alerts))
+            row.style().unpolish(row)
+            row.style().polish(row)
+
+
 class ImageList(QFrame):
     changed = Signal()
     selected = Signal(int)
@@ -163,6 +240,8 @@ class ImageList(QFrame):
         row.addWidget(button("All", lambda: self.check_all(True), role="link"))
         row.addWidget(button("None", lambda: self.check_all(False), role="link"))
         root.addLayout(row)
+        self.quality = FitReview(window)
+        root.addWidget(self.quality)
         panel = frame("footer")
         settings = box(panel, margin=14, gap=5)
         for title, callback, key in [
@@ -287,6 +366,128 @@ class ImageList(QFrame):
                 self.table.setItem(i, 2, item)
 
 
+class PhotoCheck(QFrame):
+    """Show what the checked detections can support before running the solver."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.setObjectName("panel")
+        self.window = window
+        layout = box(self, margin=(20, 14, 20, 14), gap=10)
+        top = box(row=True, gap=12)
+        top.addWidget(label("Photo check", "heading"))
+        self.state = label("", "badge")
+        top.addWidget(self.state)
+        top.addStretch()
+        self.action = button("", self.act, role="primary")
+        top.addWidget(self.action)
+        layout.addLayout(top)
+        stats = frame("soft")
+        row = box(stats, row=True, margin=12, gap=14)
+        self.values = []
+        for name in ("SELECTED", "DISTINCT GRIDS", "GRID POINTS", "CORNER BOXES"):
+            col = box(gap=3)
+            col.addWidget(label(name, "caps"))
+            value = label("", "metric")
+            value.setAccessibleName(name)
+            self.values.append(value)
+            col.addWidget(value)
+            row.addLayout(col, 1)
+        self.values[1].setToolTip(
+            "Exact copies of the same detected grid count once. Similar poses can still repeat."
+        )
+        layout.addWidget(stats)
+        self.message = label("", "muted")
+        self.message.setWordWrap(True)
+        layout.addWidget(self.message)
+        layout.addStretch()
+        self.hint = label("", "hint")
+        self.hint.setWordWrap(True)
+        layout.addWidget(self.hint)
+
+    def act(self):
+        if self.keep_size:
+            table = self.window.sidebar.table
+            with QSignalBlocker(table):
+                for i in self.window.sidebar.checked():
+                    if self.window.views[i].size != self.keep_size:
+                        table.item(i, 0).setCheckState(Qt.Unchecked)
+            self.window.invalidate()
+        else:
+            self.callback()
+
+    def display(self, indexed, grid):
+        w = self.window
+        views = [v for _, v in indexed]
+        sizes = Counter(v.size for v in views)
+        unique = distinct_detections(views)
+        missing = [name.lower() for name, n in zip(CORNERS, grid.boxes) if not n]
+        n = len(views)
+        for widget, value in zip(
+            self.values,
+            (
+                n,
+                unique,
+                f"{sum(len(v.ids) for v in views):,}",
+                f"{4 - len(missing)} / 4" if grid.size_px else "—",
+            ),
+        ):
+            widget.setText(str(value))
+        self.keep_size = None
+        ready = unique >= MIN_VIEWS and len(sizes) == 1
+        gaps = not grid.meets_coverage
+        state = "Coverage gaps" if gaps else "Ready to fit"
+        if not ready:
+            state = "Check selection"
+        action, self.callback = "Calibrate", w.run_calibration
+        hint = "Keep fresh poses aside for validation. Lock focus, zoom and resolution."
+        if len(sizes) > 1:
+            self.keep_size = sizes.most_common(1)[0][0]
+            action = f"Keep {self.keep_size[0]} × {self.keep_size[1]} only"
+            message = "Mixed resolutions. Select one image size before fitting. This only unchecks photos."
+            hint = "    ·    ".join(f"{a} × {b} px ({count})" for (a, b), count in sizes.items())
+        elif not ready:
+            action, self.callback = "Add photos", w.add_files
+            message = f"Calibration needs at least {MIN_VIEWS} distinct views. Change the tilt and position of the board."
+            if n >= MIN_VIEWS:
+                message = "Repeated detections leave fewer than three distinct views. Add different board poses."
+            if any(v.quality.get("retry_markers") for v in w.views):
+                action, self.callback = "Retry small markers", w.review_detections
+            elif sum(v.usable for v in w.views) >= MIN_VIEWS and n < MIN_VIEWS:
+                action, self.callback = "Select usable photos", lambda: w.sidebar.check_all(True)
+            elif not n:
+                action, self.callback = "Check target", w.edit_board
+                message = "No selected detections. Check the board dimensions, pattern and marker dictionary."
+        elif any(v.quality.get("recovered") for v in views):
+            message = "Review recovered photos before calibrating. Check that the dots sit on real crossings."
+        elif w.settings.selects_model and n < (5 if w.settings.mode == "precision" else 6):
+            minimum = 5 if w.settings.mode == "precision" else 6
+            message = f"A basic fit is possible. Use at least {minimum} photos in four distinct pose groups for lens comparison."
+        elif unique < n:
+            message = "Some detections repeat exactly. Replace repeats with new angles to improve the fit."
+        elif missing:
+            zones = (
+                "all four corner boxes"
+                if len(missing) == 4
+                else "the dashed boxes (" + ", ".join(missing) + ")"
+            )
+            message = f"Add tilted views with grid crossings in {zones}."
+            hint = "You can fit now and use the capture guide to reach these corners. Reserve fresh poses for validation."
+        elif gaps:
+            message = "The corners have points. Move the board into empty cells to cover at least half the map."
+        else:
+            message = "All four corner boxes have points. Include different distances and tilts about both axes."
+        self.state.setText(state)
+        self.state.setObjectName("badge" if ready and not gaps else "warning")
+        self.state.style().unpolish(self.state)
+        self.state.style().polish(self.state)
+        self.action.setText(action)
+        self.action.setVisible(not w.is_demo or ready or self.keep_size is not None)
+        self.message.setText(message)
+        self.hint.setText(hint)
+        return ready
+
+
 class Workspace(QWidget):
     def __init__(self, window):
         super().__init__()
@@ -304,14 +505,21 @@ class Workspace(QWidget):
         top.setHandleWidth(4)
         self.image = ImagePanel()
         self.scene = ScenePanel()
+        self.coverage = PhotoCoverage()
+        self.coverage.map.selected.connect(self.sidebar.table.selectRow)
+        self.preview = QStackedWidget()
+        self.preview.addWidget(self.coverage)
+        self.preview.addWidget(self.scene)
         top.addWidget(self.image)
-        top.addWidget(self.scene)
+        top.addWidget(self.preview)
         top.setSizes([605, 440])
         center.addWidget(top)
         analysis = frame()
         bottom = box(analysis)
         self.summary = Summary()
         self.diagnostics = Diagnostics()
+        self.check = PhotoCheck(window)
+        bottom.addWidget(self.check, 1)
         bottom.addWidget(self.summary)
         bottom.addWidget(self.diagnostics, 1)
         center.addWidget(analysis)
@@ -324,8 +532,15 @@ class Workspace(QWidget):
         self.sidebar.changed.connect(window.invalidate)
         self.diagnostics.chart.selected.connect(window.select_fit)
         self.diagnostics.largest.clicked.connect(window.inspect_largest)
+        self.diagnostics.uncertainty.clicked.connect(lambda: window.open_quality(1, choice=1))
         self.summary.explain.clicked.connect(window.explain_errors)
         self.scene.scene.selected.connect(window.select_fit)
+
+    def show_fit(self, fit):
+        self.preview.setCurrentWidget(self.scene if fit else self.coverage)
+        self.check.setVisible(fit is None)
+        self.summary.display(fit)
+        self.sidebar.quality.display(fit)
 
     def settings(self, board, config):
         self.sidebar.board.setText(board.label)

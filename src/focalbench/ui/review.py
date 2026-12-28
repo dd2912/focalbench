@@ -29,8 +29,10 @@ from ..quality import (
     checklist_mask,
     corner_masks,
     highest_p95,
+    projection_samples,
     training_support,
 )
+from ..selection import eligible_alternatives
 from .dialogs import MODELS, note
 from .errors import ErrorGuide
 from .image import ValidationPhoto
@@ -120,6 +122,7 @@ def draw_target(p, xy, board, live=False):
 
 class SpatialMap(QWidget):
     inspect = Signal(int, int, bool)
+    guide_here = Signal(float, float)
 
     def __init__(self):
         super().__init__()
@@ -130,10 +133,15 @@ class SpatialMap(QWidget):
         self.targets = {}
         self.rect_px = QRectF()
         self.high = 1
+        self.samples = None
+        self.focused = None
 
     def display(self, fit, page, choice, show_board):
         self.fit = fit
         self.page = page
+        self.indirect = None
+        self.low = 0.0
+        self.empty = "Run a stability check to see the resampled fits."
         self.field = self.overlay = self.heat = self.observations = None
         self.planned = None
         self.targets.clear()
@@ -157,13 +165,42 @@ class SpatialMap(QWidget):
                     if len(self.planned):
                         self.legend += "      Gold rings · predicted crossings in the selected box"
         elif page == 1:
-            if "stability" in data:
+            if choice == 1:
+                self.empty = "Projection uncertainty is unavailable for this fit."
+                if fit.covariance is not None:
+                    if self.samples is None:
+                        self.samples = projection_samples(fit, fit.settings.region)
+                    _, cov, indirect = self.samples
+                    self.indirect = indirect.reshape(30, 40)
+                    valid = np.isfinite(cov).all(axis=(1, 2))
+                    if valid.any():
+                        axes = np.full(len(cov), np.nan)
+                        axes[valid] = np.sqrt(np.maximum(0, np.linalg.eigvalsh(cov[valid])[:, -1]))
+                        self.field = axes.reshape(30, 40)
+                        self.low = float(np.nanmin(axes))
+                        self.high = max(float(np.nanmax(axes)), self.low + 1e-8)
+                        self.legend = "Fixed-ray uncertainty · 1σ"
+                        if indirect.any():
+                            self.legend += " · Gold stripes mark unsupported spline terms"
+            elif choice == 2:
+                self.empty = "Compare eligible models to see where their rays differ."
+                if "disagreement" in data:
+                    self.field = np.asarray(data["disagreement"]["max_shift_px"], dtype=float)
+                    self.legend = "Maximum shift from the active model"
+                elif ("comparison" in data or "selection" in data) and not eligible_alternatives(
+                    fit
+                ):
+                    self.empty = "No other eligible model for this comparison."
+            elif "stability" in data:
                 self.field = np.asarray(data["stability"]["p95_px"], dtype=float)
+                self.legend = "Projection shift · 95th percentile"
+            if self.field is not None:
                 missing = ~np.isfinite(self.field)
-                self.heat = _heatmap(np.nan_to_num(self.field), self.high, missing)
-                self.legend = "Projection shift · 95th percentile" + (
-                    " · Stripes mean unavailable" if missing.any() else ""
+                self.heat = _heatmap(
+                    np.nan_to_num(self.field) - self.low, self.high - self.low, missing
                 )
+                if missing.any():
+                    self.legend += " · Gray stripes mean unavailable"
         else:
             if choice > 0 and "validation" in data:
                 area = data["validation"]["crossfit_support" if choice == 3 else "support"]
@@ -211,14 +248,30 @@ class SpatialMap(QWidget):
         return i, j
 
     def mousePressEvent(self, event):
-        target = self.targets.get(self.cell_at(event))
-        if target and event.button() == Qt.LeftButton:
+        if event.button() != Qt.LeftButton:
+            return
+        pos = self.cell_at(event)
+        target = self.targets.get(pos)
+        if target:
             _, index, point = target
             self.inspect.emit(index, point, self.separate)
+        elif pos is not None and self.observations is None:
+            self.request_guide(pos)
+
+    def request_guide(self, pos):
+        """Convert a map cell center to stored sensor pixel coordinates."""
+        i, j = pos
+        rows, cols = self.field.shape
+        lo, hi = np.array(self.fit.settings.region).reshape(2, 2)
+        uv = (lo + (hi - lo) * [(j + 0.5) / cols, (i + 0.5) / rows]) * self.fit.size - 0.5
+        self.guide_here.emit(*uv)
 
     def mouseMoveEvent(self, event):
         position = self.cell_at(event)
-        self.setCursor(Qt.PointingHandCursor if position in self.targets else Qt.ArrowCursor)
+        can_plan = position is not None and self.observations is None
+        self.setCursor(
+            Qt.PointingHandCursor if position in self.targets or can_plan else Qt.ArrowCursor
+        )
         if position is None:
             QToolTip.hideText()
             return
@@ -226,7 +279,11 @@ class SpatialMap(QWidget):
         v = self.field[i, j]
         value = f"{v:.4f} px" if self.unit == "px" else f"{v:.0f} points"
         if not np.isfinite(v):
-            value = "No common ray across refits" if self.page == 1 else "Unobserved"
+            value = "Ray unavailable" if self.page == 1 else "Unobserved"
+        elif self.indirect is not None:
+            value = "Major axis · 1σ " + value
+            if self.indirect[position]:
+                value += "\nSome spline controls have no direct measurements."
         elif self.observations is not None:
             n = self.observations[i, j]
             value = f"P95 {value} · {n} {'point' if n == 1 else 'points'}"
@@ -236,6 +293,11 @@ class SpatialMap(QWidget):
                 error, index, _ = self.targets[position]
                 name = self.fit.diagnostics["validation"]["views"][index]["image"]
                 value += f"\nClick to inspect the largest miss · {error:.4f} px in {name}"
+        if can_plan:
+            if self.page == 1:
+                count = self.train["grid"][int((i + 0.5) * 8 / 30)][int((j + 0.5) * 12 / 40)]
+                value += f"\n{count} training points in the surrounding coverage cell"
+            value += "\nClick to find the nearest planned crossing."
         QToolTip.showText(
             event.globalPosition().toPoint(), f"Row {i + 1}, column {j + 1} · {value}", self
         )
@@ -270,6 +332,10 @@ class SpatialMap(QWidget):
             hatch = QBrush(QColor("#506479"), Qt.BDiagPattern)
             for i, j in np.argwhere(missing):
                 p.fillRect(QRectF(area.x() + dx * j, area.y() + dy * i, dx, dy), hatch)
+            if self.indirect is not None:
+                hatch = QBrush(QColor(AMBER), Qt.BDiagPattern)
+                for i, j in np.argwhere(self.indirect):
+                    p.fillRect(QRectF(area.x() + dx * j, area.y() + dy * i, dx, dy), hatch)
             if self.observations is not None:
                 # Keep small overruns visible even close to the midpoint of the color scale.
                 p.save()
@@ -301,10 +367,21 @@ class SpatialMap(QWidget):
                     for color, width in ((NAVY, 5), (AMBER, 2.5)):
                         p.setPen(QPen(QColor(color), width))
                         p.drawEllipse(QPointF(*xy), 6, 6)
+                if self.focused is not None:
+                    p.setClipping(False)
+                    p.setBrush(Qt.NoBrush)
+                    point, nearest = points_on_screen(np.array(self.focused), sensor, size)
+                    p.setPen(QPen(QColor(NAVY), 4))
+                    p.drawLine(QPointF(*point), QPointF(*nearest))
+                    p.setPen(QPen(QColor("white"), 2))
+                    p.drawLine(QPointF(*point), QPointF(*nearest))
+                    p.drawEllipse(QPointF(*point), 8, 8)
+                    p.setPen(QPen(QColor(AMBER), 3))
+                    p.drawEllipse(QPointF(*nearest), 5, 5)
             p.setClipping(False)
         elif self.heat is None:
             p.setPen(QColor("white"))
-            p.drawText(sensor, Qt.AlignCenter, "Run a stability check to see the resampled fits.")
+            p.drawText(sensor, Qt.AlignCenter | Qt.TextWordWrap, self.empty)
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(QColor("#91abbf"), 1))
         p.drawRect(area)
@@ -335,10 +412,15 @@ class SpatialMap(QWidget):
             x = self.width() - width - 22
             ramp = _heatmap(np.linspace(0, 1, 190)[None, :], 1)
             p.drawImage(QRectF(x, self.height() - 39, width, 7), ramp)
-            p.drawText(QRectF(x, self.height() - 30, width, 21), Qt.AlignLeft, "0")
-            hi = f"{self.high:g}" + ("+" if self.unit == "px" else "") + " " + self.unit
+            p.drawText(QRectF(x, self.height() - 30, width, 21), Qt.AlignLeft, f"{self.low:.4g}")
+            hi = (
+                f"{self.high:.4g}"
+                + ("+" if self.unit == "px" and self.indirect is None else "")
+                + " "
+                + self.unit
+            )
             p.drawText(QRectF(x, self.height() - 30, width, 21), Qt.AlignRight, hi)
-            if self.unit == "px":
+            if self.unit == "px" and self.indirect is None:
                 mid = x + width / 2
                 limit = f"Limit {f.settings.tolerance_px:g}"
                 p.drawText(QRectF(x, self.height() - 30, width, 21), Qt.AlignHCenter, limit)
@@ -580,6 +662,7 @@ class Review(QWidget):
         row = box(main, row=True, gap=16, margin=13)
         self.canvas = SpatialMap()
         self.canvas.inspect.connect(self.inspect_cell)
+        self.canvas.guide_here.connect(self.guide_here)
         row.addWidget(self.canvas, 1)
         panel = QWidget()
         panel.setFixedWidth(300)
@@ -610,6 +693,8 @@ class Review(QWidget):
         controls.addStretch()
         self.action = button("", self.perform, role="primary")
         self.capture = button("Open live capture", window.capture)
+        self.weakest = button("Guide me to the peak", self.guide_peak)
+        controls.addWidget(self.weakest)
         controls.addWidget(self.capture)
         controls.addWidget(self.action)
         row.addWidget(panel)
@@ -626,6 +711,10 @@ class Review(QWidget):
         self.choice.currentIndexChanged.connect(self.update_map)
 
     def display(self, fit):
+        if self.fit is not fit:
+            self.canvas.samples = None
+            self.canvas.focused = None
+            self.map_index = 0
         self.fit = fit
         self.canvas.fit = fit
         self.validate.setText(
@@ -660,6 +749,7 @@ class Review(QWidget):
     def change(self, index):
         if not self.fit:
             return
+        self.canvas.focused = None
         self.stack.setCurrentIndex(max(0, index - 2))
         data = self.fit.diagnostics
         w, h = self.fit.size
@@ -677,6 +767,11 @@ class Review(QWidget):
             if index == 0:
                 for i, s in enumerate(data.get("guide", {}).get("suggestions", [])):
                     self.choice.addItem(f"{i + 1}    {s['target']}")
+            if index == 1:
+                self.choice.addItems(
+                    ["Stability · P95 shift", "Projection uncertainty · 1σ", "Model disagreement"]
+                )
+                self.choice.setCurrentIndex(self.map_index)
             if index == 2:
                 self.choice.addItem("Training points")
                 if "validation" in data:
@@ -689,6 +784,35 @@ class Review(QWidget):
         self.action.setText(("Plan next views", "Run stability check", self.validate.text())[index])
         self.update_map()
 
+    def guide_peak(self):
+        field = self.canvas.field
+        if field is not None and np.isfinite(field).any():
+            self.canvas.request_guide(np.unravel_index(np.nanargmax(field), field.shape))
+
+    def guide_here(self, x, y):
+        """Select a real suggestion, reporting the actual distance to the request."""
+        if self.fit is None or self.window.job:
+            return
+        if "guide" not in self.fit.diagnostics:
+            self.window.analyze("guide", then=lambda: self.guide_here(x, y))
+            return
+        point = np.array([x, y])
+        choices = []
+        for i, spec in enumerate(self.fit.diagnostics["guide"]["suggestions"]):
+            mesh = project_board(self.fit.board, self.fit.size, np.array(spec["pose"]), self.fit)
+            xy = mesh[1:-1, 1:-1].reshape(-1, 2)
+            distance = np.linalg.norm(xy - point, axis=1)
+            j = int(np.argmin(distance))
+            choices.append((distance[j], i, xy[j]))
+        if not choices:
+            return
+        _, index, nearest = min(choices, key=lambda row: row[0])
+        self.tabs.setCurrentIndex(0)
+        self.choice.setCurrentIndex(index)
+        self.overlay.setChecked(True)
+        self.canvas.focused = point, nearest
+        self.update_map()
+
     def update_map(self, *_):
         page = self.tabs.currentIndex()
         if not self.fit or page >= 3:
@@ -696,7 +820,13 @@ class Review(QWidget):
         f = self.fit
         d = f.diagnostics
         i = max(0, self.choice.currentIndex())
+        if page == 1:
+            self.map_index = i
+        if self.sender() is self.choice and page == 0:
+            self.canvas.focused = None
         self.canvas.display(f, page, i, self.overlay.isChecked())
+        self.weakest.setVisible(page == 1 and self.canvas.field is not None)
+        self.action.setEnabled(True)
         self.title.setText(("Suggested views", "Projection stability", "Observed support")[page])
         cfg = f.settings
         self.subtitle.setText(
@@ -728,8 +858,69 @@ class Review(QWidget):
                     f"drops by {1 - ratio:.0%} after {i + 1} {noun}. Replan after capture."
                 )
                 if not spec["added"][zone]:
-                    desc = "No point reaches this box in the plan. Try higher resolution or a denser pattern."
+                    desc = "No crossing is predicted in this box. A sharp edge view may still help. Save it manually or try higher resolution."
+                if self.canvas.focused is not None and self.overlay.isChecked():
+                    point, nearest = self.canvas.focused
+                    distance = np.linalg.norm(point - nearest)
+                    desc = (
+                        f"White ring · requested location. The nearest planned crossing is "
+                        f"{distance:.1f} px away. Check the measured position after capture."
+                    )
                 self.action.setText("Replan views")
+        elif page == 1 and i:
+            field = self.canvas.field
+            uncertainty = i == 1
+            self.title.setText("Projection uncertainty" if uncertainty else "Model disagreement")
+            if field is not None:
+                rows = [
+                    ("Median", f"{np.nanmedian(field):.4f} px"),
+                    ("Peak", f"{np.nanmax(field):.4f} px"),
+                    ("Unavailable", str(np.count_nonzero(~np.isfinite(field)))),
+                ]
+            if uncertainty:
+                self.action.setText("See training coverage")
+                desc = "The fit could not estimate uncertainty. Check coverage and board tilt."
+                if field is not None:
+                    desc = (
+                        "Each cell shows the longer 1σ axis for a fixed ray. This estimate "
+                        "depends on the fitted model and can miss shared bias. Click a cell to plan a view."
+                    )
+                    if f.spline is not None:
+                        count = np.count_nonzero(self.canvas.indirect)
+                        rows.append(("Extrapolated cells", str(count)))
+                        if count:
+                            desc = (
+                                "Gold stripes mark predictions that depend on spline controls with "
+                                "no direct measurements. A small 1σ value there can be misleading."
+                            )
+            else:
+                comparison = d.get("comparison", d.get("selection"))
+                self.action.setText("Compare lenses" if comparison is None else "Compare rays")
+                desc = (
+                    "Refit other eligible models on these same photos. Compare their rays "
+                    "with the active lens after allowing one rotation per model."
+                )
+                if comparison is not None and not eligible_alternatives(f):
+                    desc = "The active fit has no eligible alternative. Review the lens comparison to see why."
+                    self.action.setText("See lens comparison")
+                elif field is not None:
+                    result = d["disagreement"]
+                    rows.extend(
+                        [
+                            ("Other fits", str(len(result["models"]))),
+                            ("Failed fits", str(len(result["failures"]))),
+                        ]
+                    )
+                    desc = (
+                        "Largest shift from the active lens after alignment. "
+                        "Agreement alone cannot establish accuracy. Compared with "
+                        + ", ".join(result["models"][:2])
+                        + (
+                            f" and {len(result['models']) - 2} more."
+                            if len(result["models"]) > 2
+                            else "."
+                        )
+                    )
         elif page == 1:
             desc = d.get(
                 "stability_error",
@@ -783,7 +974,7 @@ class Review(QWidget):
                     (name, f"{v} {'point' if v == 1 else 'points'}")
                     for name, v in zip(CORNERS, counts)
                 )
-                desc = "Each corner box spans 10% of the working width and height. Striped cells have no observations."
+                desc = "Each corner box spans 10% of the working width and height. Stripes mean no observations. Click a cell to find the nearest planned crossing."
         for j, (name, value) in enumerate(self.values):
             name.setText(rows[j][0] if j < len(rows) else "")
             value.setText(rows[j][1] if j < len(rows) else "")
@@ -794,6 +985,18 @@ class Review(QWidget):
 
     def perform(self):
         index = self.tabs.currentIndex()
+        if index == 1 and self.choice.currentIndex() == 1:
+            self.tabs.setCurrentIndex(2)
+            return
+        if index == 1 and self.choice.currentIndex() == 2:
+            data = self.fit.diagnostics
+            if "comparison" not in data and "selection" not in data:
+                self.window.analyze("comparison")
+            elif eligible_alternatives(self.fit):
+                self.window.analyze("disagreement")
+            else:
+                self.tabs.setCurrentIndex(3)
+            return
         if index == 2:
             if self.canvas.targets:
                 cell = max(self.canvas.targets, key=lambda ij: self.canvas.field[ij])

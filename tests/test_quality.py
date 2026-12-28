@@ -22,11 +22,73 @@ from focalbench.quality import (
     highest_p95,
     local_errors,
     pixel_grid,
+    projection_samples,
     support,
 )
 from focalbench.selection import compare_models, grouped_folds, solve
 from focalbench.validation import Reference, validate
 from focalbench.workflow import analyze, run_session
+
+
+def test_projection_samples_cover_the_sensor_and_propagate_free_terms(simulate):
+    _, _, views = simulate("fisheye", noise=0.05)
+    fit = calibrate(views, Board(), Settings(model="fisheye", fixed=("k4",)))
+    grid, cov, indirect = projection_samples(fit)
+    np.testing.assert_array_equal(grid, pixel_grid(fit.size))
+    assert not indirect.any()
+    # The inverse is checked at 1e-4 px, well below the simulated corner noise.
+    rays = unit_rays(fit, grid)
+    xy, jac, _ = fit.project(rays, np.zeros(6))
+    np.testing.assert_allclose(xy, grid, atol=1e-4, rtol=0)
+    j = jac[:, fit.settings.free].reshape(len(grid), 2, -1)
+    np.testing.assert_allclose(cov, j @ fit.covariance @ j.transpose(0, 2, 1))
+    cropped = (0.1, 0.2, 0.6, 0.8)
+    xy, _, _ = projection_samples(fit, cropped)
+    np.testing.assert_array_equal(xy, pixel_grid(fit.size, cropped))
+
+
+def test_projection_samples_mark_unsupported_spline_coefficients(simulate):
+    _, _, views = simulate(noise=0.05)
+    # Keep only the right half of the training photos in sensor coordinates.
+    restricted = []
+    for view in views:
+        keep = view.pixels[:, 0] > 510
+        if keep.sum() >= 10:
+            restricted.append(replace(view, ids=view.ids[keep], pixels=view.pixels[keep]))
+    cfg = Settings(model="spline", fixed=("k3",), deformation="shared", spline_cells=4)
+    xy, cov, extrapolated = projection_samples(calibrate(restricted, Board(), cfg))
+    assert np.isfinite(cov).all()
+    assert extrapolated[xy[:, 0] < 100].all()
+    assert not extrapolated[(xy[:, 0] > 700) & (abs(xy[:, 1] - 375) < 50)].any()
+
+
+def test_model_disagreement_refits_only_other_eligible_lenses(sample_fit):
+    candidate = {
+        "model": "pinhole",
+        "fixed": [],
+        "label": "Active",
+        "eligible": True,
+        "deformation": "flat",
+    }
+    rows = [
+        candidate,
+        dict(candidate, fixed=["k3"], label="Fixed k3"),
+        dict(candidate, model="fisheye", label="Rejected", eligible=False),
+    ]
+    fit = replace(sample_fit, diagnostics={"comparison": {"candidates": rows}})
+    result = analyze(fit, ["disagreement"])
+    check = result.diagnostics["disagreement"]
+    assert check["models"] == ["Fixed k3"]
+    assert "disagreement" not in fit.diagnostics
+    other = calibrate(fit.views, fit.board, replace(fit.settings, fixed=("k3",)))
+    grid = pixel_grid(fit.size)
+    expected = ray_shift(fit, grid, unit_rays(fit, grid), other)
+    # Both refits use the same input, so only roundoff in pixel coordinates is expected.
+    np.testing.assert_allclose(np.ravel(check["max_shift_px"]), expected, atol=1e-9)
+    json.dumps(report(result), allow_nan=False)
+    rows[1]["eligible"] = False
+    with pytest.raises(ValueError, match="No other eligible"):
+        analyze(fit, ["disagreement"])
 
 
 def test_limit_counts_exclude_unmeasured_regions_and_include_exact_limit_as_within():

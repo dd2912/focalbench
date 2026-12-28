@@ -449,6 +449,66 @@ def compare_models(views, board, settings=DEFAULTS, progress=None, *, include_sp
     return _compare(views, board, settings, progress, include_spline)
 
 
+def _candidate_settings(settings, row):
+    return replace(
+        settings,
+        model=row["model"],
+        fixed=tuple(row["fixed"]),
+        sensor_prior=row.get("sensor_prior", False),
+        deformation=row["deformation"],
+        spline_cells=row.get("spline_cells", settings.spline_cells),
+    )
+
+
+def eligible_alternatives(fit):
+    """Keep only comparable candidates distinct from the current configuration."""
+    data = fit.diagnostics
+    comparison = data.get("comparison", data.get("selection", {}))
+    alternatives = []
+    for row in comparison.get("candidates", []):
+        if not row["eligible"]:
+            continue
+        cfg = _candidate_settings(fit.settings, row)
+        if cfg != fit.settings:
+            alternatives.append((row["label"], cfg))
+    return alternatives
+
+
+def model_disagreement(fit, progress=None):
+    """Maximum aligned ray shift from the active lens on identical retained views."""
+    alternatives = eligible_alternatives(fit)
+    if not alternatives:
+        raise ValueError("No other eligible model. Check the lens comparison for rejected fits.")
+    grid = pixel_grid(fit.size, fit.settings.region)
+    reference = unit_rays(fit, grid, partial=True)
+    shifts, names, failed = [], [], {}
+    for i, (name, cfg) in enumerate(alternatives):
+
+        def notify(*_, i=i, name=name):
+            if progress:
+                progress(i, len(alternatives), f"Comparing rays · {name}")
+
+        notify()
+        try:
+            other = calibrate(fit.views, fit.board, cfg, notify)
+            shifts.append(ray_shift(fit, grid, reference, other, partial=True))
+            names.append(name)
+        except (ValueError, cv.error, np.linalg.LinAlgError) as error:
+            failed[name] = str(error)
+    if not shifts:
+        raise ValueError("No alternative fit could be compared on the retained photos.")
+    # A missing ray in any compared model leaves the location unknown.
+    peak = np.max(shifts, axis=0)
+    valid = np.isfinite(peak)
+    if not valid.any():
+        raise ValueError("The compared lenses have no common rays in the working area.")
+    return {
+        "models": names,
+        "failures": failed,
+        "max_shift_px": np.where(valid, peak, None).reshape(30, 40).tolist(),
+    }
+
+
 def _corner_splits(views, board, settings, progress):
     """Refit the lens and all poses on alternate original corners, then score the rest."""
     scores = []
@@ -544,14 +604,7 @@ def solve(views, board, settings=DEFAULTS, progress=None):
         fallback = str(error)
     while comparison["selected"] is not None:
         winner = next(c for c in comparison["candidates"] if c["label"] == comparison["selected"])
-        cfg = replace(
-            settings,
-            model=winner["model"],
-            fixed=tuple(winner["fixed"]),
-            deformation=winner["deformation"],
-            sensor_prior=winner.get("sensor_prior", False),
-            spline_cells=winner.get("spline_cells", settings.spline_cells),
-        )
+        cfg = _candidate_settings(settings, winner)
         try:
             fit, removed, protected = _screen(views, board, cfg, progress)
             if settings.mode == "precision":

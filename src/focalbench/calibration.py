@@ -282,12 +282,16 @@ class Calibration:
 
     def projection_grid(self, cols=12, rows=8):
         """One-sigma pixel covariance of fixed ideal rays from intrinsic uncertainty."""
-        if self.covariance is None:
-            raise ValueError("Intrinsic covariance is unavailable.")
         w, h = self.size
         x, y = np.meshgrid((np.arange(cols) + 0.5) * w / cols, (np.arange(rows) + 0.5) * h / rows)
         rays = np.column_stack((x.ravel(), y.ravel(), np.ones(x.size))) @ np.linalg.inv(self.K).T
         xy, jac, _ = self.project(rays, np.zeros(6))
+        return xy, self.projection_covariance(jac)
+
+    def projection_covariance(self, jac):
+        """Propagate the fitted lens covariance through fixed-ray pixel Jacobians."""
+        if self.covariance is None:
+            raise ValueError("Intrinsic covariance is unavailable.")
         free = np.r_[self.settings.free, np.arange(len(self.params), jac.shape[1])]
         j = jac[:, free].reshape(-1, 2, len(free))
         cov = (
@@ -295,7 +299,7 @@ class Calibration:
             if self.spline is None
             else self.joint_covariance[: len(free), : len(free)]
         )
-        return xy, j @ cov @ j.transpose(0, 2, 1)
+        return j @ cov @ j.transpose(0, 2, 1)
 
 
 def _initialize(objects, views, settings):
@@ -485,6 +489,11 @@ def _covariance(blocks, cost, dof, warnings):
         return None
 
 
+def distinct_detections(views):
+    """Count exact repeats once, before pose similarity and folder grouping."""
+    return len({(v.ids.tobytes(), v.pixels.tobytes()) for v in views})
+
+
 def _validate(views, board):
     if len(views) < MIN_VIEWS:
         raise ValueError(f"Need at least {MIN_VIEWS} usable images from different angles.")
@@ -514,7 +523,7 @@ def _validate(views, board):
         if np.linalg.matrix_rank(np.diff(view.pixels, axis=0)) < 2:
             raise ValueError(f"Collinear image points in {view.path.name}.")
         objects.append(points)
-    if len({(v.ids.tobytes(), v.pixels.tobytes()) for v in views}) < MIN_VIEWS:
+    if distinct_detections(views) < MIN_VIEWS:
         raise ValueError(
             "Use at least three distinct target poses. Repeated frames are insufficient."
         )

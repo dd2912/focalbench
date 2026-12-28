@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Event
 
 import cv2 as cv
+import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, QStandardPaths, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
@@ -22,9 +23,10 @@ from PySide6.QtWidgets import (
 
 from ..board import images_in, read_image
 from ..capture import check_frame, inspect_frame, preview_corner, replan, store_frame
-from ..grid import corner_box
+from ..grid import cell_indices, corner_box
 from ..guidance import guide_target, starter
-from ..quality import corner_masks
+from ..quality import MIN_COVERED_CELLS, corner_masks
+from .coverage import CoverageGrid
 from .dialogs import note
 from .review import AMBER, NAVY, draw_target, fit_rect, points_on_screen
 from .style import AQUA, box, button, frame, label
@@ -244,7 +246,7 @@ class CaptureDialog(QDialog):
         controls = QWidget()
         controls.setFixedWidth(286)
         area.addWidget(controls)
-        side = box(controls, gap=9)
+        side = box(controls, gap=6)
         side.addWidget(label("Capture plan", "heading"))
         self.append = QCheckBox("Add to current images")
         self.append.setChecked(bool(self.previous_views))
@@ -266,9 +268,27 @@ class CaptureDialog(QDialog):
         self.stats = label("", "hint")
         self.stats.setWordWrap(True)
         side.addWidget(self.stats)
-        side.addStretch()
+        self.coverage = CoverageGrid(compact=True)
+        self.coverage.setMaximumHeight(140)
+        self.coverage.setToolTip(
+            "Teal cells have saved measurements. Gold dots are the current frame."
+        )
+        self.progress = label("", "value")
+        self.gain = label("", "hint")
+        self.gain.setToolTip(self.coverage.toolTip())
+        side.addWidget(self.progress)
+        side.addWidget(self.coverage, 1)
+        side.addWidget(self.gain)
         self.auto = QCheckBox("Auto-save when aligned and steady")
         side.addWidget(self.auto)
+        self.pause = QCheckBox("Pause at coverage goal")
+        self.pause.setToolTip(
+            f"Pause auto-save after 12 views cover at least {MIN_COVERED_CELLS} of 96 cells and all four "
+            "corner boxes. Calibrate and validate to check accuracy."
+        )
+        self.pause.setVisible(False)
+        self.auto.toggled.connect(self.pause.setVisible)
+        side.addWidget(self.pause)
         self.next = button("Next replay frame", self.advance)
         self.next.hide()
         side.addWidget(self.next)
@@ -313,18 +333,43 @@ class CaptureDialog(QDialog):
     def reset_motion(self):
         self.stable = 0
 
+    def update_coverage(self):
+        views = self.views
+        grid = self.coverage
+        grid.display(list(enumerate(views)), self.settings.region, self.image_size)
+        cells = grid.occupied
+        corners = np.count_nonzero(grid.boxes)
+        self.progress.setText(f"{len(views)} views   ·   {cells}/96 cells   ·   {corners}/4 boxes")
+        self.goal_met = len(views) >= 12 and grid.meets_coverage
+        self.progress.setToolTip(self.pause.toolTip())
+        self.preview_gain()
+
+    def preview_gain(self):
+        view = self.reading.view if self.reading else None
+        grid = self.coverage
+        grid.focus(view)
+        text = "Teal · saved cells     Gold · current points"
+        if grid.highlight is not None:
+            cells = np.unique(cell_indices(view.pixels, view.size, self.settings.region))
+            new = int(np.count_nonzero(grid.grid.ravel()[cells[cells >= 0]] == 0))
+            text = f"Gold · current frame adds {new} new {'cell' if new == 1 else 'cells'}"
+        self.gain.setText(text)
+
     def orient_preview(self):
         """Change only the live display. Keep replay and saved files in camera order."""
         replay = bool(self.source and self.source.paths)
         self.parent().mirror_live_preview = self.mirror.isChecked()
         self.mirror.setVisible(not replay)
         self.preview.mirrored = self.mirror.isChecked() and not replay
+        self.coverage.mirrored = self.preview.mirrored
+        self.coverage.update()
         self.label_guide()
         self.preview.update()
         if self.source and self.reading:
             self.feedback(self.reading, self.previous)
 
     def reset_plan(self):
+        self.update_coverage()
         self.plan_fit = self.original_fit if self.append.isChecked() else None
         self.shots = (
             []
@@ -374,7 +419,9 @@ class CaptureDialog(QDialog):
                 f"Tilt {spec['tilt_deg']:.0f}°   ·   Roll {roll}°   ·   Depth {spec['center_z_mm']:.0f} mm"
             )
             if not spec["added"][spec["zone"]]:
-                self.pose.setText("No crossing predicted in this box. Try higher resolution.")
+                self.pose.setText(
+                    "Edge view · no crossing predicted in the box. Save manually if useful."
+                )
         else:
             self.pose.setText("Approximate pose until enough tilted views are available.")
 
@@ -382,6 +429,7 @@ class CaptureDialog(QDialog):
         self.stable = 0
         self.mesh = self.goal = None
         self.corner = None
+        self.edge_view = False
         self.preview.overlay = None
         self.preview.corner = None
         self.label_guide()
@@ -393,6 +441,7 @@ class CaptureDialog(QDialog):
             )
             if spec:
                 self.corner = self.plan_fit.settings.region, spec["zone"]
+                self.edge_view = not spec["added"][spec["zone"]]
             if self.outline.isChecked():
                 self.preview.overlay = self.mesh
                 self.preview.corner = self.corner
@@ -463,26 +512,34 @@ class CaptureDialog(QDialog):
 
     def feedback(self, data, previous):
         """Explain the measured frame, including when the user retargets a paused replay."""
+        self.snap.setText("Save frame")
         manual, reason = check_frame(
             data,
             self.board,
             self.views,
             previous,
             self.goal,
-            corner=self.corner,
+            corner=None if self.edge_view else self.corner,
             camera=self.plan_fit,
             mirrored=self.preview.mirrored,
         )
-        if self.source.paths and reason == "Hold the target still.":
-            reason = "Replay frame. Save it or advance to the next image."
         if manual and self.corner is not None:
             region, zone = self.corner
             n = int(corner_masks(data.view.original, data.view.size, region)[zone].sum())
+            if (
+                self.edge_view
+                and not n
+                and (not reason or (self.source.paths and reason == "Hold the target still."))
+            ):
+                self.snap.setText("Save edge view")
+                reason = "This view can improve the fit. Saving it leaves the corner box open."
             badge = f"{n} {'point' if n == 1 else 'points'} in box" if n else "Box empty"
             self.show_badge(badge if reason else f"Ready · {badge}", warning=not n)
         else:
             badge = "Ready" if not reason else "Detected" if manual else "Check frame"
             self.show_badge(badge, warning=not manual)
+        if self.source.paths and reason == "Hold the target still.":
+            reason = "Replay frame. Save it or advance to the next image."
         self.message.setText(reason or "Aligned and steady. Ready to capture.")
         self.message.setToolTip(reason)
         return manual, reason
@@ -493,9 +550,11 @@ class CaptureDialog(QDialog):
         v = data.view
         if self.image_size != v.size:
             self.image_size = v.size
+            self.update_coverage()
             self.refresh_goal()
         self.previous = self.reading.view if self.reading else None
         self.reading = data
+        self.preview_gain()
         manual, reason = self.feedback(data, self.previous)
         self.preview.display(data)
         self.caption.setText(f"{title}   ·   {v.size[0]} × {v.size[1]} px   ·   {self.board.label}")
@@ -514,8 +573,11 @@ class CaptureDialog(QDialog):
                     "Replay uses the same detector as live capture. Automatic saving is off."
                 )
         else:
-            if self.auto.isChecked() and self.stable >= 3:
-                self.save_frame()
+            if self.auto.isChecked():
+                if self.pause.isChecked() and self.goal_met:
+                    self.pause_auto()
+                elif self.stable >= 3:
+                    self.save_frame()
             self.source.next_frame.set()
 
     def advance(self):
@@ -539,6 +601,7 @@ class CaptureDialog(QDialog):
         self.finish.setEnabled(True)
         self.saved.append(view.path)
         self.new_views.append(view)
+        self.update_coverage()
         self.tally.setText(f"{len(self.saved)} saved")
         self.status.setText(f"Saved {view.path.name}")
         self.show_badge("Saved")
@@ -548,6 +611,14 @@ class CaptureDialog(QDialog):
         self.message.setToolTip(str(view.path))
         self.stable = 0
         self.plan()
+        if self.auto.isChecked() and self.pause.isChecked() and self.goal_met:
+            self.pause_auto()
+
+    def pause_auto(self):
+        self.auto.setChecked(False)
+        self.gain.setText("Coverage goal met · check the fit")
+        self.tally.setText(f"{len(self.saved)} saved · Auto-save paused")
+        self.pause.setChecked(False)
 
     def plan(self):
         views = self.views
@@ -605,6 +676,9 @@ class CaptureDialog(QDialog):
         )
         self.message.setText(worker.error or "Choose a source to continue.")
         self.preview.display(None)
+        self.preview_gain()
+        self.stats.clear()
+        self.snap.setText("Save frame")
         self.orient_preview()
 
     def done(self, result):

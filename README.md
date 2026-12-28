@@ -1,16 +1,26 @@
 # FocalBench
 
-[![Download FocalBench for Windows x64 (ZIP)](docs/download-windows.svg)](https://github.com/dd2912/focalbench/releases/download/v0.2.0/FocalBench-0.2.0-windows-x64.zip)
-[![Download FocalBench for macOS on Apple silicon (ZIP)](docs/download-macos-arm64.svg)](https://github.com/dd2912/focalbench/releases/download/v0.2.0/FocalBench-0.2.0-macos-arm64.zip)
-[![Download FocalBench for macOS on Intel (ZIP)](docs/download-macos-intel.svg)](https://github.com/dd2912/focalbench/releases/download/v0.2.0/FocalBench-0.2.0-macos-x86_64.zip)
-[![Download AppImage for Linux x86-64](docs/download-appimage.svg)](https://github.com/dd2912/focalbench/releases/download/v0.2.0/FocalBench-0.2.0-x86_64.AppImage)
-[![Download Flatpak for Linux x86-64](docs/download-flatpak.svg)](https://github.com/dd2912/focalbench/releases/download/v0.2.0/FocalBench-0.2.0-x86_64.flatpak)
+[![Download FocalBench for Windows x64 (ZIP)](docs/download-windows.svg)](https://github.com/dd2912/focalbench/releases/download/v0.3.0/FocalBench-0.3.0-windows-x64.zip)
+[![Download FocalBench for macOS on Apple silicon (ZIP)](docs/download-macos-arm64.svg)](https://github.com/dd2912/focalbench/releases/download/v0.3.0/FocalBench-0.3.0-macos-arm64.zip)
+[![Download FocalBench for macOS on Intel (ZIP)](docs/download-macos-intel.svg)](https://github.com/dd2912/focalbench/releases/download/v0.3.0/FocalBench-0.3.0-macos-x86_64.zip)
+[![Download AppImage for Linux x86-64](docs/download-appimage.svg)](https://github.com/dd2912/focalbench/releases/download/v0.3.0/FocalBench-0.3.0-x86_64.AppImage)
+[![Download Flatpak for Linux x86-64](docs/download-flatpak.svg)](https://github.com/dd2912/focalbench/releases/download/v0.3.0/FocalBench-0.3.0-x86_64.flatpak)
 
-[Release v0.2.0](https://github.com/dd2912/focalbench/releases/tag/v0.2.0) · [Installation instructions](#install-focalbench) · [Run from source](#run-the-sample)
+[News](#news) · [Release v0.3.0](https://github.com/dd2912/focalbench/releases/tag/v0.3.0) · [Installation instructions](#install-focalbench) · [Run from source](#run-the-sample)
 
 Calibrate a camera from ChArUco or checkerboard photos. Follow a live capture guide, inspect poses in 3D, compare lens models and check the result on separate images. Processing stays on your machine.
 
 ![FocalBench showing a detected target, target-fixed camera poses and per-image errors](docs/workspace.png)
+
+## News
+
+**December 28, 2026 — FocalBench v0.3.0 brings guided calibration to the desktop app**
+
+- **Before calibration**, [Photo check](docs/quality.md#start-with-better-observations) flags repeated detections, mixed image sizes and gaps in coverage. Click a populated cell to see which photos cover it.
+- **During capture**, preview how many empty cells the current frame would fill. You can set auto-save to pause when you reach the coverage goal.
+- **After calibration**, the [interactive maps](docs/quality.md#interpret-the-maps) show where projections are uncertain and where lens models disagree. Click a spot to see the closest suggested board position. The Quality panel links to open checks and validation on fresh photos.
+
+[Install FocalBench](#install-focalbench) and choose **Project → Run sample** to [try the new controls](#try-the-new-controls-with-the-sample) without a camera.
 
 ## Run the sample
 
@@ -28,6 +38,12 @@ On Windows, create the environment with `py -m venv .venv` and activate it with 
 On Linux, a virtual environment created from Conda can inherit a keyboard library that looks for missing XKB data. FocalBench checks for system keyboard files before starting Qt and respects an explicit [`XKB_CONFIG_ROOT`](https://xkbcommon.org/doc/current/group__include-path.html). If you see `failed to create xkb context`, check that your chosen directory contains `rules/evdev` and `symbols/`. To use Fedora's system data for one run, try `XKB_CONFIG_ROOT=/usr/share/X11/xkb focalbench gui --demo`.
 
 The sample renders twelve JPEGs from a known camera. It runs the actual detector and optimizer, including on partially visible targets. Expect about **0.04–0.05 px RMS** and focal lengths near **905 px** and **890 px**. Detector and JPEG versions affect the last digits. This is a software check. Real calibration quality depends on your own images and target.
+
+### Try the new controls with the sample
+
+1. The sample starts with a fitted camera. Uncheck one image to open **Photo check**, then recheck it and select **Calibrate**.
+2. Open **Uncertainty → Open uncertainty map** and select **Guide me to the peak**. The guide shows how far the nearest planned grid crossing is from the requested spot.
+3. Return to **Stability map** and choose **Model disagreement → Compare rays**. Hover over the center and corners to compare the shifts in pixels. **Lens comparison** shows which models qualified.
 
 ### Understand the result in two minutes
 
@@ -147,14 +163,14 @@ Choose one package for **x86-64 Linux** and open a terminal in the folder where 
 **AppImage** includes Python, Qt, NumPy and OpenCV. Use a graphical Linux system with glibc 2.34 or newer. If FUSE is unavailable, insert `--appimage-extract-and-run` before `gui`.
 
 ```sh
-chmod +x FocalBench-0.2.0-x86_64.AppImage
-./FocalBench-0.2.0-x86_64.AppImage gui --mode precision --demo
+chmod +x FocalBench-0.3.0-x86_64.AppImage
+./FocalBench-0.3.0-x86_64.AppImage gui --mode precision --demo
 ```
 
 **Flatpak** uses the Freedesktop 25.08 runtime. Install the bundle once per user and launch it from the desktop menu or terminal.
 
 ```sh
-flatpak install --user ./FocalBench-0.2.0-x86_64.flatpak
+flatpak install --user ./FocalBench-0.3.0-x86_64.flatpak
 flatpak run io.github.dd2912.FocalBench gui --mode precision --demo
 ```
 
@@ -163,6 +179,8 @@ Both demos should fit 12 images at about **0.046 px RMS**. Omit `gui --mode prec
 The Flatpak uses the system file chooser for other paths. For command-line access to a project folder, use `flatpak run --filesystem="$PWD" io.github.dd2912.FocalBench demo "$PWD/demo-images"` from that folder. OpenCV accesses camera devices directly. To use **Start camera**, launch with `flatpak run --device=all io.github.dd2912.FocalBench`. This grants access to all devices for that run. Imported photos, folder replay and the demo work without it.
 
 ### Build the Linux packages from source
+
+The desktop build scripts for Linux, Windows and macOS require the `packaging/` directory in the development checkout. With the public source snapshot, [run the app directly with Python](#run-the-sample).
 
 Build on **x86-64 Linux** with Python 3.12 or newer and pip. On Fedora, set up the build tools once. The Flatpak commands are only needed for the Flatpak build.
 

@@ -127,7 +127,11 @@ QPushButton#primary {background: #007d78; color: #ffffff; border-color: #007d78;
 QPushButton#primary:hover {background: #006c68;}
 QPushButton#link, QPushButton#tool {border: none; padding: 4px 6px; background: transparent; color: #007d78;}
 QPushButton#link:hover, QPushButton#tool:hover {background: #e3f3f1;}
+QPushButton#checkRow {text-align: left; padding: 5px 9px; background: #eef6f6; color: #006860; border: 1px solid transparent;}
+QPushButton#checkRow[attention="true"] {background: #fff4e4; color: #894506;}
+QPushButton#checkRow:hover {border-color: #73aba9;}
 QPushButton#go:disabled, QPushButton#top:disabled {color: #7d96a8; background: #1c3349; border-color: #2b4359;}
+QPushButton#primary:disabled {color: #607789; background: #e3ebf0; border-color: #d3dfe6;}
 QPushButton:disabled, QPushButton#link:disabled, QPushButton#tool:disabled {color: #8ca1ac;}
 QPushButton:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {border-color: #1bad9e;}
 QPushButton::menu-indicator {image: none;}

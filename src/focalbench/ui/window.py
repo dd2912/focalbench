@@ -494,39 +494,25 @@ class Window(QMainWindow):
         self.flat_action.setEnabled(False)
         self.save_action.setEnabled(bool(self.views))
         self.solve.setEnabled(False)
-        self.workspace.summary.display(None)
+        self.workspace.show_fit(None)
         self.workspace.diagnostics.display(None, None)
         if not self.views:
+            self.workspace.coverage.map.clear()
             self.message("Ready", "Single-camera calibration   ·   Local processing")
             return
         checked = self.sidebar.checked()
-        self.solve.setEnabled(len(checked) >= MIN_VIEWS)
+        indexed = [(i, self.views[i]) for i in checked]
+        self.workspace.coverage.display(indexed, self.settings.region)
+        ready = self.workspace.check.display(indexed, self.workspace.coverage.map)
+        self.solve.setEnabled(ready)
         self.sidebar.using.setText(f"{len(checked)} selected")
         self.sidebar.set_fit(self.views, None, {})
         self.inspect(self.sidebar.table.currentRow())
         skipped = sum(not view.usable for view in self.views)
-        recovered = sum(bool(self.views[i].quality.get("recovered")) for i in checked)
         retry = any(v.quality.get("retry_markers") for v in self.views)
-        if len(checked) < MIN_VIEWS:
-            hint = (
-                "Choose “Retry small markers” under Images or move closer and take new photos."
-                if retry
-                else "Check your target settings and choose photos taken at different angles."
-            )
-            self.workspace.diagnostics.blank.setText(
-                f"Calibration needs at least {MIN_VIEWS} usable photos. You have {len(checked)} selected.\n{hint}"
-            )
-        elif recovered:
-            self.workspace.diagnostics.blank.setText(
-                "Review recovered photos before calibrating.\n"
-                "Check that every teal dot sits on a real crossing. Double-click the image to reset the zoom."
-            )
-        else:
-            self.workspace.diagnostics.blank.setText(
-                "Choose Calibrate to fit the camera.\n"
-                "Then open Explain errors to see where the predictions missed."
-            )
-        if len(checked) < MIN_VIEWS and retry:
+        if not ready and (len(checked) >= MIN_VIEWS or self.workspace.check.keep_size):
+            self.message("Check input", self.workspace.check.message.text())
+        elif len(checked) < MIN_VIEWS and retry:
             self.message(
                 "Too few corners",
                 "Choose Retry small markers under Images, check the board layout or move closer.",
@@ -572,7 +558,6 @@ class Window(QMainWindow):
                     "flexible": " · per-view flex",
                 }[fit.settings.deformation]
             )
-            self.workspace.summary.display(fit)
             self.output.setEnabled(True)
             self.yaml_action.setEnabled(fit.spline is None)
             self.validation_action.setEnabled(True)
@@ -580,6 +565,7 @@ class Window(QMainWindow):
             self.distance_action.setEnabled(True)
             self.quality_button.setEnabled(True)
             self.review.display(fit)
+            self.workspace.show_fit(fit)
             self.warning.setVisible(bool(fit.warnings))
             self.warning.setText(
                 f"{len(fit.warnings)} warnings…" if len(fit.warnings) != 1 else "1 warning…"
@@ -606,7 +592,17 @@ class Window(QMainWindow):
         if self.pages.currentWidget() is self.review:
             self.inspect_page()
             return
+        self.open_quality(self.review.tabs.currentIndex())
+
+    def open_quality(self, tab, *, choice=None, checklist=False):
+        if self.fit is None or self.job:
+            return
         self.pages.setCurrentWidget(self.review)
+        self.review.tabs.setCurrentIndex(tab)
+        if choice is not None:
+            self.review.choice.setCurrentIndex(choice)
+        if checklist:
+            self.review.checklist()
         if (
             self.review.tabs.currentIndex() == 0
             and "guide" not in self.fit.diagnostics
@@ -614,17 +610,20 @@ class Window(QMainWindow):
         ):
             self.analyze("guide")
 
-    def analyze(self, key):
+    def analyze(self, key, *, then=None):
         if self.fit is None or self.job:
             return
 
         def apply(fit):
             self.fit.diagnostics = fit.diagnostics
             self.review.display(self.fit)
+            self.sidebar.quality.display(self.fit)
             self.message(
                 "Checks passed" if self.review.outcome["meets_checks"] else "Needs review",
                 "Quality checks updated. Export JSON to save the results.",
             )
+            if then:
+                then()
 
         self.run(lambda progress: analyze(self.fit, [key], progress), apply)
 
@@ -683,6 +682,8 @@ class Window(QMainWindow):
         if not 0 <= row < len(self.views):
             return
         index = self.mapping.get(row)
+        if self.fit is None:
+            self.workspace.coverage.map.focus(self.views[row])
         self.workspace.image.display(self.views[row], self.board, self.fit, index)
         self.workspace.scene.display(self.fit, index)
         self.workspace.diagnostics.display(self.fit, index)
@@ -772,6 +773,7 @@ class Window(QMainWindow):
             data["validation"] = result
             data["assessment"] = result["assessment"]
             self.review.display(self.fit)
+            self.sidebar.quality.display(self.fit)
             self.message(
                 "Checks passed" if result["assessment"]["meets_checks"] else "Needs review",
                 ("Sample   ·   " if sample else "")

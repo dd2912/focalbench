@@ -9,7 +9,7 @@ from .calibration import Settings
 from .flex import check_flex
 from .guidance import plan_views
 from .quality import assessment, bootstrap, error_details
-from .selection import compare_models, solve
+from .selection import compare_models, model_disagreement, solve
 
 DEFAULTS = Settings()
 
@@ -40,6 +40,8 @@ def analyze(fit, tasks, progress=None, *, allow_partial=False):
         try:
             if key == "stability":
                 value = bootstrap(fit, progress=progress)
+            elif key == "disagreement":
+                value = model_disagreement(replace(fit, diagnostics=diagnostics), progress)
             elif key == "guide":
                 value = plan_views(fit, progress)
             elif key == "comparison":
@@ -54,6 +56,7 @@ def analyze(fit, tasks, progress=None, *, allow_partial=False):
                     progress,
                     include_spline=fit.settings.mode == "research",
                 )
+                diagnostics.pop("disagreement", None)
             else:
                 raise ValueError(f"Unknown analysis {key}.")
             diagnostics[key] = value

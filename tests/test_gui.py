@@ -224,6 +224,93 @@ def test_cancel_does_not_replace_active_selection(desktop, samples):
     assert len(window.views) == 3
 
 
+def test_photo_check_links_cells_and_prevents_invalid_fits(desktop, samples):
+    app, window, wait = desktop
+    window.import_paths(samples[:6])
+    wait()
+    panel = window.workspace
+    grid = panel.coverage.map
+    check = panel.check
+    assert grid.isVisible() and check.isVisible()
+    assert grid.grid.sum() == sum(len(v.ids) for v in window.views)
+    grid.grab()
+    cell = next(c for c, rows in grid.owners.items() if 0 not in rows)
+    row = grid.owners[cell][0]
+    i, j = divmod(int(cell), 12)
+    point = grid.area.topLeft() + QPointF(
+        (j + 0.5) * grid.area.width() / 12, (i + 0.5) * grid.area.height() / 8
+    )
+    QTest.mouseClick(grid, Qt.LeftButton, pos=point.toPoint())
+    assert window.sidebar.table.currentRow() == row
+    assert grid.highlight is window.views[row]
+    window.sidebar.table.item(0, 0).setCheckState(Qt.Unchecked)
+    assert grid.grid.sum() == sum(len(v.ids) for v in window.views[1:])
+    window.views[-1] = replace(window.views[-1], size=(340, 220))
+    window.invalidate()
+    assert not window.solve.isEnabled() and grid.size_px is None
+    check.action.click()
+    app.processEvents()
+    assert window.exclusions() == {0, 5} and window.solve.isEnabled()
+    for i in (2, 3, 4):
+        window.views[i] = replace(window.views[1], path=window.views[i].path)
+    window.invalidate()
+    assert not window.solve.isEnabled()
+    assert "Repeated" in check.message.text()
+    window.sidebar.check_all(False)
+    assert grid.size_px is None and not grid.grid.any()
+
+
+def test_quality_actions_link_uncertainty_to_the_nearest_guide_pose(desktop, samples):
+    from focalbench.guidance import project_board
+    from focalbench.quality import pixel_grid
+
+    app, window, wait = desktop
+    window.configure(Settings(region=(0.05, 0.1, 0.92, 0.86)))
+    window.import_paths(samples)
+    wait()
+    window.workspace.check.action.click()
+    wait()
+    fit = window.fit
+    actions = window.sidebar.quality
+    review = window.review
+    assert actions.isVisible() and not window.workspace.check.isVisible()
+    assert "guide" not in fit.diagnostics
+    actions.shift.click()
+    assert review.tabs.currentIndex() == 1 and review.choice.currentIndex() == 0
+    window.inspect_page()
+    panel = window.workspace.diagnostics
+    panel.tabs.setCurrentIndex(4)
+    assert panel.uncertainty.isVisible()
+    panel.uncertainty.click()
+    assert review.tabs.currentIndex() == 1 and review.choice.currentIndex() == 1
+    app.processEvents()
+    assert review.canvas.field.shape == (30, 40)
+    peak = np.nanargmax(review.canvas.field)
+    target = pixel_grid(fit.size, fit.settings.region)[peak]
+    review.weakest.click()
+    wait()
+    assert window.fit is fit and review.tabs.currentIndex() == 0
+    requested, closest = review.canvas.focused
+    np.testing.assert_allclose(requested, target)
+    distances = []
+    for shot in fit.diagnostics["guide"]["suggestions"]:
+        mesh = project_board(fit.board, fit.size, np.array(shot["pose"]), fit)
+        distances.append(np.linalg.norm(mesh[1:-1, 1:-1] - target, axis=2).min())
+    assert review.choice.currentIndex() == np.argmin(distances)
+    assert np.linalg.norm(closest - target) == pytest.approx(min(distances))
+    assert "nearest" in review.detail.text()
+    review.tabs.setCurrentIndex(2)
+    app.processEvents()
+    review.canvas.grab()
+    QTest.mouseClick(review.canvas, Qt.LeftButton, pos=review.canvas.rect_px.center().toPoint())
+    assert review.tabs.currentIndex() == 0 and review.canvas.focused is not None
+    window.inspect_page()
+    actions.checks.click()
+    assert review.tabs.currentIndex() == 4
+    window.invalidate()
+    assert review.canvas.samples is None and not actions.isVisible()
+
+
 def test_settings_validate_and_match_models(desktop):
     app, window, _ = desktop
     target = BoardDialog(window, Board())
@@ -328,7 +415,7 @@ def test_retry_small_markers_keeps_exclusions_and_cycles_recovered_photos(
         origin = canvas.origin()
         pixels = (canvas.view.pixels + 0.5) * canvas.scale() + [origin.x(), origin.y()]
         assert (pixels >= 0).all() and (pixels < [canvas.width(), canvas.height()]).all()
-        assert "Review recovered" in window.workspace.diagnostics.blank.text()
+        assert "Review recovered" in window.workspace.check.message.text()
     window.configure(replace(window.settings, recover_markers=False))
     wait()
     assert sidebar.recovery.text() == "Retry small markers (2)"
@@ -361,6 +448,11 @@ def test_independent_validation_does_not_replace_active_fit(desktop, samples, mo
     assert len(results[0]["views"]) == 3 and results[0]["rms_px"] < 0.25
     assert window.review.outcome == results[0]["assessment"] == fit.diagnostics["assessment"]
     assert window.review.status.toolTip().splitlines() == results[0]["assessment"]["issues"]
+    assert "New photos" in window.sidebar.quality.validation.text()
+    window.sidebar.quality.validation.click()
+    assert window.review.tabs.currentIndex() == 2
+    assert window.review.choice.currentIndex() == 3
+    window.inspect_page()
     window.show_review()
     window.review.tabs.setCurrentIndex(2)
     window.review.choice.setCurrentIndex(2)
@@ -873,8 +965,11 @@ def test_replay_capture_and_replanning(desktop, samples, tmp_path):
         for i in range(4):
             _until(app, lambda: dialog.next.isEnabled() and dialog.planner is None)
             assert dialog.snap.isEnabled()
+            assert dialog.coverage.grid.sum() == sum(len(v.ids) for v in dialog.new_views)
+            assert dialog.coverage.highlight is dialog.reading.view
             dialog.snap.click()
             assert len(dialog.saved) == i + 1 and not dialog.snap.isEnabled()
+            assert dialog.coverage.grid.sum() == sum(len(v.ids) for v in dialog.new_views)
             if i < 3:
                 dialog.next.click()
         _until(app, lambda: dialog.planner is None)
@@ -1017,6 +1112,71 @@ def test_mirrored_live_view_flips_guide_and_directions_but_preserves_save(
     reopened.reject()
 
 
+def test_edge_view_is_manual_and_does_not_fill_the_box(desktop, tmp_path, planned_corner):
+    import cv2 as cv
+
+    from focalbench.ui.capture import CaptureDialog
+
+    app, window, _ = desktop
+    fit, shots, frame = planned_corner
+    shifted = cv.warpAffine(frame.image, np.float32([[1, 0, 9], [0, 1, 10]]), fit.size)
+    path = tmp_path / "shifted.png"
+    assert cv.imwrite(str(path), shifted)
+    dialog = CaptureDialog(window)
+    dialog.destination = tmp_path / "saved"
+    dialog.plan_fit = fit
+    dialog.shots = [dict(shots[0], added=[0] * 4)]
+    dialog.populate()
+    dialog.show()
+    try:
+        dialog.open_source([path])
+        _until(app, lambda: dialog.next.isEnabled())
+        assert dialog.snap.text() == "Save edge view"
+        assert dialog.badge.text() == "Box empty"
+        assert not dialog.coverage.mirrored
+        _, reason = dialog.feedback(dialog.reading, dialog.reading.view)
+        assert reason and not dialog.saved
+        dialog.snap.click()
+        assert len(dialog.saved) == 1 and dialog.coverage.boxes[0] == 0
+        assert dialog.coverage.grid.sum() > 0
+    finally:
+        dialog.reject()
+        _until(app, lambda: dialog.source is None)
+
+
+def test_capture_pause_uses_saved_coverage_and_never_validates_the_fit(desktop, sample_fit):
+    from focalbench.capture import inspect_frame
+    from focalbench.ui.capture import CaptureDialog
+
+    _, window, _ = desktop
+    dialog = CaptureDialog(window)
+    # Put a measured point in each box. The goal also needs twelve saved photos.
+    frame = sample_fit.views[-1]
+    coordinates = frame.pixels.copy()
+    coordinates[:4] = (
+        np.array([[0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]]) * frame.size
+    )
+    dialog.new_views = [replace(frame, pixels=coordinates), *sample_fit.views[:10]]
+    dialog.update_coverage()
+    assert not dialog.goal_met
+    dialog.new_views.append(sample_fit.views[10])
+    dialog.update_coverage()
+    assert dialog.goal_met and dialog.coverage.boxes.all()
+    dialog.auto.setChecked(True)
+    dialog.pause.setChecked(True)
+    # The very next live frame must pause auto-save even without a target in view.
+    source = Mock(paths=None)
+    source.isInterruptionRequested.return_value = False
+    dialog.source = source
+    image = np.zeros((*frame.size[::-1], 3), dtype=np.uint8)
+    dialog.receive(inspect_frame(image, window.board, window.settings), "Live")
+    source.next_frame.set.assert_called_once()
+    dialog.source = None
+    assert not dialog.auto.isChecked() and "paused" in dialog.tally.text()
+    assert window.fit is None
+    dialog.reject()
+
+
 def test_device_capture_is_opt_in_and_auto_save_is_duplicate_safe(desktop, tmp_path, monkeypatch):
     import cv2 as cv
     import numpy as np
@@ -1054,6 +1214,8 @@ def test_device_capture_is_opt_in_and_auto_save_is_duplicate_safe(desktop, tmp_p
         np.testing.assert_array_equal(cv.imread(str(dialog.saved[0])), image)
         dialog.start.click()
         _until(app, lambda: dialog.source is None)
+        assert dialog.coverage.highlight is None
+        assert dialog.coverage.occupied > 0
         device.release.assert_called_once()
         device.isOpened.return_value = False
         dialog.start.click()

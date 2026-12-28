@@ -5,12 +5,13 @@ from collections import Counter
 import cv2 as cv
 import numpy as np
 
-from .calibration import calibrate
+from .calibration import bent_points, calibrate
 from .geometry import ray_shift, unit_rays
 from .grid import FULL, cell_indices, counts, relative
 from .poses import grouped_indices, pose_groups
 
 CORNERS = ("Top left", "Top right", "Bottom left", "Bottom right")
+MIN_COVERED_CELLS = 48
 
 
 def pixel_grid(size, region=FULL, cols=40, rows=30):
@@ -19,6 +20,37 @@ def pixel_grid(size, region=FULL, cols=40, rows=30):
     x = x0 + (np.arange(cols) + 0.5) * (x1 - x0) / cols
     y = y0 + (np.arange(rows) + 0.5) * (y1 - y0) / rows
     return np.stack(np.meshgrid(x, y), axis=2).reshape(-1, 2) * size - 0.5
+
+
+def projection_samples(fit, region=FULL, cols=40, rows=30):
+    """Sample sensor pixels, invert to camera rays and hold those rays fixed.
+
+    Report unavailable inverses separately from spline extrapolation. A spline
+    coefficient with no effect on any fitted observation can still change the
+    queried projection. Its smoothing penalty is not an observation.
+    """
+    grid = pixel_grid(fit.size, region, cols, rows)
+    rays = unit_rays(fit, grid, partial=True)
+    valid = np.isfinite(rays).all(axis=1)
+    cov = np.full((len(grid), 2, 2), np.nan)
+    extrapolated = np.zeros(len(grid), dtype=bool)
+    if valid.any():
+        _, jac, _ = fit.project(rays[valid], np.zeros(6))
+        cov[valid] = fit.projection_covariance(jac)
+        if fit.spline is not None:
+            start = len(fit.params)
+            seen = np.zeros(fit.spline.controls.size, dtype=bool)
+            for i, (view, pose) in enumerate(zip(fit.views, fit.poses)):
+                points = fit.board.points(view.ids)
+                if fit.bows_mm is not None:
+                    points = bent_points(points, fit.board, fit.bows_mm[i])
+                _, data, _ = fit.project(points, pose)
+                seen |= np.any(data[:, start:] != 0, axis=0)
+                if seen.all():
+                    break
+            indirect = np.any(jac[:, start:][:, ~seen] != 0, axis=1)
+            extrapolated[valid] = indirect.reshape(-1, 2).any(axis=1)
+    return grid, cov, extrapolated
 
 
 def corner_masks(pixels, size, region=FULL):
@@ -232,10 +264,29 @@ def assessment(fit, validation=None, stability=None):
 
 def evaluate_checks(settings, train, warnings, validation, stability):
     """Apply identical criteria to stored camera exports and in-memory fits."""
-    tol = settings.tolerance_px
-    issues = []
+    sections = checklist_sections(settings, train, validation, stability)
+    issues = [issue for group in sections.values() for issue in group]
+    issues.extend(warnings)
+    return {
+        "tolerance_px": settings.tolerance_px,
+        "region": list(settings.region),
+        "meets_checks": not issues,
+        "issues": issues,
+    }
 
-    def check_p95(label, area):
+
+def checklist_sections(settings, train, validation, stability):
+    """Group open checks by the evidence that raised them, in report order."""
+    tol = settings.tolerance_px
+    sections = {
+        "training_coverage": [],
+        "validation_coverage": [],
+        "training_error": [],
+        "validation_error": [],
+        "stability": [],
+    }
+
+    def check_p95(issues, label, area):
         values = [area.get("p95_px"), *area.get("corner_p95_px", [])]
         observed = [area["occupied"], *area["corner_counts"]]
         if (
@@ -253,7 +304,10 @@ def evaluate_checks(settings, train, warnings, validation, stability):
         if value is not None and value > tol:
             issues.append(f"{label} · {name} P95 is {value:.4f} px, above your {tol:g} px limit.")
 
-    for label, data in (("Training", train), ("Validation", validation and validation["support"])):
+    for label, data, issues in (
+        ("Training", train, sections["training_coverage"]),
+        ("Validation", validation and validation["support"], sections["validation_coverage"]),
+    ):
         if data is None:
             issues.append(
                 "Validate on separate images."
@@ -264,20 +318,21 @@ def evaluate_checks(settings, train, warnings, validation, stability):
         missing = [name.lower() for name, count in zip(CORNERS, data["corner_counts"]) if not count]
         if missing:
             issues.append(f"{label} lacks points in the " + ", ".join(missing) + ".")
-        if data["occupied"] < 48:
+        if data["occupied"] < MIN_COVERED_CELLS:
             issues.append(f"{label} covers only {data['occupied']} of 96 cells.")
     if train is not None:
-        check_p95("Fitted photos", train)
+        check_p95(sections["training_error"], "Fitted photos", train)
     if validation:
+        issues = sections["validation_error"]
         if validation.get("skipped"):
             issues.append("Review skipped photos. Only successfully scored photos count here.")
         if any(v.get("possible_flex") for v in validation["views"]):
             issues.append(
                 "Possible flex or motion in check photos. Repeat with a rigid, still target."
             )
-        check_p95("New photos", validation["support"])
+        check_p95(issues, "New photos", validation["support"])
         if area := validation.get("crossfit_support"):
-            check_p95("Corners kept out of pose fitting", area)
+            check_p95(issues, "Corners kept out of pose fitting", area)
         elif validation.get("crossfit") is not None:
             issues.append("Separate corners lack regional error data. Repeat the check.")
         if validation.get("independent_pose_groups", len(validation["views"])) < 3:
@@ -297,6 +352,7 @@ def evaluate_checks(settings, train, warnings, validation, stability):
             )
         if geometry and geometry["unavailable"]:
             issues.append("Check both endpoints are visible in every measurement photo.")
+    issues = sections["stability"]
     if stability is None:
         issues.append("Run a stability check.")
     else:
@@ -312,10 +368,4 @@ def evaluate_checks(settings, train, warnings, validation, stability):
             issues.append(
                 "Some resampled fits raised solver warnings. Review the stability report."
             )
-    issues.extend(warnings)
-    return {
-        "tolerance_px": tol,
-        "region": list(settings.region),
-        "meets_checks": not issues,
-        "issues": issues,
-    }
+    return sections

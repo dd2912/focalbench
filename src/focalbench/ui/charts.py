@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..calibration import shape_profile
-from ..quality import error_details
+from ..quality import error_details, projection_samples
 from .style import BLUE, GOLD, INK, LINE, MUTED, TEAL, box, button, frame, label
 
 
@@ -57,6 +57,7 @@ class Chart(QWidget):
         self.mode = 0
         self.by_area = False
         self.details = {}
+        self.samples = None
         self.hits = []
 
     def mousePressEvent(self, event):
@@ -104,7 +105,7 @@ class Chart(QWidget):
         values = self.fit.per_view
         ymax = max(float(values.max()) * 1.14, 1e-6)
         top, base, left, right = 39, h - 34, 60, split - 19
-        for value in np.linspace(0, ymax, 5):
+        for value in np.linspace(0, ymax, 4 if h < 151 else 5):
             y = base - value / ymax * (base - top)
             _line(p, left, y, right, y)
             _text(p, 1, y, f"{value:.3f}", align=Qt.AlignRight, width=51, size=11)
@@ -166,16 +167,20 @@ class Chart(QWidget):
         dots = residuals * (side * 0.5 / bounds) + [x, y]
         p.drawPoints(QPolygonF([QPointF(*point) for point in dots]))
 
-    def _map(self, p, title, notes, aspect=None):
+    def _map_rect(self, aspect=None):
         w, h = self.width(), self.height()
         if aspect is None:
             aspect = self.fit.size[0] / self.fit.size[1]
         width = min(w * 0.62, (h - 26) * aspect)
         height = width / aspect
         start = (w - width - 235) / 2
-        rect = QRectF(start, (h - height) / 2, width, height)
+        return QRectF(start, (h - height) / 2, width, height)
+
+    def _map(self, p, title, notes, aspect=None):
+        rect = self._map_rect(aspect)
+        h = self.height()
         p.fillRect(rect, QColor("#f2f6f9"))
-        tx = start + width + 27
+        tx = rect.right() + 27
         _text(p, tx, h / 2 - 46, title, INK, bold=True, width=245, size=13)
         spacing = 18 if h < 160 else 21
         for i, text in enumerate(notes):
@@ -302,35 +307,50 @@ class Chart(QWidget):
         if self.fit.covariance is None:
             _text(p, 20, 32, "Projection uncertainty unavailable for this fit.", width=400)
             return
-        locations, cov = self.fit.projection_grid()
-        eig, basis = np.linalg.eigh(cov)
+        if self.samples is None:
+            self.samples = projection_samples(self.fit, cols=12, rows=8)
+        locations, cov, indirect = self.samples
+        valid = np.isfinite(cov).all(axis=(1, 2))
+        if not valid.any():
+            _text(p, 20, 32, "No valid rays on the sensor grid.", width=400)
+            return
+        eig, basis = np.linalg.eigh(cov[valid])
         axes = np.sqrt(np.maximum(0, eig))
         ref = max(float(np.percentile(axes[:, 1], 95)), 1e-9)
+        area = self._map_rect()
+        # Leave space between typical ellipses when the chart is short.
+        pitch = min(area.width() / 12, area.height() / 8)
+        radius = max(1, min(8, round(0.35 * pitch)))
         rect = self._map(
             p,
             "Projection uncertainty",
             [
                 "Intrinsic uncertainty only · 1σ",
-                f"8 display px = {ref:.4g} px",
-                "Fixed ideal rays at the fitted K.",
-                "Hover for major and minor axes.",
+                f"{radius} display px = {ref:.4g} px",
+                "Fixed rays across the sensor.",
+                "Orange · unsupported spline terms"
+                if indirect.any()
+                else "Hover for major and minor axes.",
             ],
         )
         p.setClipRect(rect)
-        p.setPen(QPen(QColor(TEAL), 1.2))
-        p.setBrush(QColor(0, 150, 130, 38))
-        for pos, lengths, vectors in zip(locations, axes, basis):
-            pt = rect.topLeft() + QPointF(*(pos * rect.width() / self.fit.size[0]))
+        for pos, lengths, vectors, weak in zip(locations[valid], axes, basis, indirect[valid]):
+            color = QColor(GOLD if weak else TEAL)
+            p.setPen(QPen(color, 1.2))
+            color.setAlpha(38)
+            p.setBrush(color)
+            pt = rect.topLeft() + QPointF(*((pos + 0.5) * rect.width() / self.fit.size[0]))
             p.save()
             p.translate(pt)
             p.rotate(np.rad2deg(np.arctan2(*vectors[::-1, 1])))
-            r = np.clip(lengths * 8 / ref, 0.6, 80)
+            r = np.clip(lengths * radius / ref, 0.6, 80)
             p.drawEllipse(QPointF(), r[1], r[0])
             p.restore()
             self.hits.append(
                 (
                     QRectF(pt.x() - 6, pt.y() - 6, 12, 12),
-                    f"1σ axes · {lengths[1]:.5f}, {lengths[0]:.5f} px",
+                    f"1σ axes · {lengths[1]:.5f}, {lengths[0]:.5f} px"
+                    + ("\nSome spline controls have no direct observations." if weak else ""),
                     None,
                 )
             )
@@ -487,10 +507,6 @@ class Diagnostics(QFrame):
         super().__init__()
         self.setObjectName("panel")
         root = box(self)
-        self.blank = label("", "muted")
-        self.blank.setWordWrap(True)
-        self.blank.setAlignment(Qt.AlignCenter)
-        root.addWidget(self.blank, 1)
         self.tabs = QTabBar()
         self.tabs.setExpanding(False)
         self.tabs.setUsesScrollButtons(True)
@@ -518,6 +534,8 @@ class Diagnostics(QFrame):
         row.addWidget(self.by_area)
         self.largest = button("Inspect largest miss", role="link")
         row.addWidget(self.largest)
+        self.uncertainty = button("Open uncertainty map", role="link")
+        row.addWidget(self.uncertainty)
         root.addWidget(self.context)
         self.content = QStackedWidget()
         self.chart = Chart()
@@ -556,13 +574,14 @@ class Diagnostics(QFrame):
             return
         tab = self.tabs.currentIndex()
         self.largest.setVisible(tab == 0)
+        self.uncertainty.setVisible(tab == 4)
         self.by_area.setVisible(tab == 1)
         hints = (
             "RMS gives large misses more weight. Click a bar to inspect that photo.",
             "The lines show magnified offsets from prediction to detection. Look for nearby corners missing in the same direction.",
             "Empty cells have no measured corners. Move the board into these areas to check the lens near the edges.",
             "Values near +1 or −1 mean two estimates move together. More varied board tilts can help separate them.",
-            "Larger ellipses mean a less certain projection under this model. Check repeatability in Quality.",
+            "Larger ellipses mean a less certain projection. Use the map to plan a new view.",
             "A falling cost means the solver is improving the fit. A flat curve alone cannot confirm accuracy on new photos.",
             "Standard error estimates how much a fitted value might vary. A dash means fixed or unavailable. Compare in the same units.",
             "Positive offsets go into the print. The fitted shape can absorb lens errors. Check with a second flat target.",
@@ -581,14 +600,12 @@ class Diagnostics(QFrame):
 
     def display(self, fit, index):
         if fit is None or self.chart.fit is not fit:
+            self.chart.samples = None
             if self.tabs.currentIndex() in (7, 8):
                 self.tabs.setCurrentIndex(0)
             self.tabs.setTabVisible(7, fit is not None and fit.bows_mm is not None)
             self.tabs.setTabVisible(8, fit is not None and fit.spline is not None)
-        self.blank.setVisible(fit is None)
-        self.tabs.setVisible(fit is not None)
-        self.context.setVisible(fit is not None)
-        self.content.setVisible(fit is not None)
+        self.setVisible(fit is not None)
         if self.chart.fit is not fit and fit:
             self.chart.details = fit.diagnostics.get("errors") or error_details(fit)
             self.table.setRowCount(len(fit.params))

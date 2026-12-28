@@ -6,11 +6,21 @@ Use one camera, one focus setting and one image size. Choose the region and erro
 
 ## Start with better observations
 
+After importing photos, **Photo check** updates when you check or uncheck a row. The map uses the selected working area. Teal dots show selected detections, gold dots show the current photo and dashed corner boxes have no measured crossing. Click a populated cell to cycle through its photos. **Distinct grids** counts exact copies only once. Similar poses can still belong to one group during model selection.
+
+Mixed image sizes prevent fitting. **Keep … only** unchecks other resolutions while preserving earlier exclusions and all source files. A fit needs at least three distinct detections. **Coverage gaps** means fewer than 48 cells have points or a corner box is empty. You can still calibrate and use the guide to plan more photos.
+
+![Photo check showing 12 sample photos with 69 occupied cells and four empty corner boxes](photo-check.png)
+
 1. Enter the measured **Target** dimensions. A 14 × 13 checkerboard has 13 × 12 interior corners. For ChArUco, specify the marker dictionary, printed black marker side and first marker ID too.
 2. Select **Capture**. Choose the camera index, resolution and save folder, then **Start camera**. The device opens only on request. **Replay folder** uses local photos one at a time, with automatic saving disabled.
 3. Match the gold outline. Early poses use approximate perspective. After three usable views, the preview attempts a quick calibration. Vary tilt about both axes, rotation, distance and position. Keep the board rigid, sharp and well lit.
 4. **Save frame** preserves an unannotated, full-resolution PNG under a unique name. Optional auto-save requires three consecutive qualifying frames with stable detection, adequate contrast, edge strength, square pitch, pose novelty and alignment. With a corner box selected, auto-save waits for a measured point inside it. With a camera estimate, possible print flex or motion also pauses auto-save. You can still save a usable, distinct view manually.
 5. Choose **Import saved frames**. The selected workflow refits from the saved images. Closing without importing leaves the PNGs in the save folder.
+
+The small coverage map counts the included project photos and saved frames. Gold points preview the current frame. The count below the map estimates how many empty cells it would fill. If the guide predicts no crossing in a box, **Save edge view** lets you keep a useful aligned photo manually. The missed box stays open and auto-save still requires a measured crossing.
+
+With auto-save enabled, **Pause at coverage goal** switches it off once at least 12 views cover 48 of 96 working-area cells and all four corner boxes. The camera stays open. You can continue manually or enable auto-save again. This optional pause measures coverage only. Confirm accuracy on fresh photos after calibration.
 
 ### Which way should I move?
 
@@ -106,6 +116,16 @@ Select a rejected row to see the failed fold or threshold. The CLI prints these 
 ## Interpret the maps
 
 Set **Lens → Quality checks** to a working region and pixel tolerance. The CLI accepts normalized left, top, right and bottom bounds, for example `--region 0.1 0.1 0.9 0.9 --tolerance-px 0.3`. These controls change the evaluation region and guide. The detector still reads full-resolution images.
+
+The **Stability map** selector offers three ways to inspect the same 40 × 30 grid. You can also jump directly from **Uncertainty → Open uncertainty map** in the image workspace. Gray stripes mark unavailable values. Hover for a measurement and the number of training points in the surrounding coverage cell.
+
+- **Stability** shows how much predictions move across resampled fits. The middle of the color scale is your tolerance.
+- **Projection uncertainty** shows the longer one-standard-deviation axis for a fixed camera ray at each sensor location. The color scale spans this map's range. Gold stripes mark predictions affected by at least one spline coefficient with zero direct influence on all fitted observations. A low estimate in such an area may reflect smoothing. Even unstriped cells can be poorly constrained.
+- **Model disagreement** uses **Compare rays** to refit other eligible candidates on the same retained photos. Run **Compare lenses** first if needed. Each comparison aligns directions with one rotation and measures the shift in the active camera's pixels. The map shows the largest shift among successful alternatives. A missing ray in any of those fits leaves that cell blank. JSON records the compared models, failures and map under `diagnostics.disagreement`. The active camera stays fixed.
+
+Click any cell in these maps or a point-count map to see the nearest predicted crossing among the proposed views. **Guide me to the peak** selects the highest available value. The white ring marks the requested cell center. Check the displayed distance before choosing **Open live capture**. The selected pose may only reach a nearby location. Validation error maps still open the measured photo when you click an occupied cell.
+
+![Projection uncertainty on the sample photos, with the highest estimates near the corners](uncertainty.png)
 
 | View | How to read it |
 | --- | --- |
