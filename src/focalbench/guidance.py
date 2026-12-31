@@ -5,10 +5,11 @@ from pathlib import Path
 import cv2 as cv
 import numpy as np
 
-from .board import View
+from .board import MIN_CORNERS, View
 from .calibration import bent_points, fit_information, model_jacobians, shape_profile
 from .geometry import project_rays, unit_rays
-from .poses import MIN_CAPTURE_DISTANCE, pose_distance
+from .grid import cell_indices, corner_box, counts
+from .poses import MIN_CAPTURE_DISTANCE, pose_distance, pose_groups
 from .quality import CORNERS, corner_masks, pixel_grid, relative
 
 
@@ -44,10 +45,31 @@ def project_board(board, size, pose, fit=None, *, mesh=None):
 def guide_target(board, size, spec, fit):
     """Project the board and its interior IDs for both guidance and live matching."""
     mesh = project_board(board, size, np.asarray(spec["pose"]), fit)
-    goal = View(
-        Path("suggestion"), size, np.arange(board.corner_count), mesh[1:-1, 1:-1].reshape(-1, 2)
-    )
+    ids = np.asarray(spec.get("visible_ids", range(board.corner_count)), dtype=int)
+    goal = View(Path("suggestion"), size, ids, mesh[1:-1, 1:-1].reshape(-1, 2)[ids])
     return mesh, goal
+
+
+def corner_pose_goal(board):
+    """Live capture target, separate from the minimum data required to fit a lens."""
+    return 3 if board.kind == "charuco" else 1
+
+
+def corner_pose_counts(views, board, region):
+    """One vote per distinct measured pose in each box, including imported images."""
+    hits = []
+    for view in views:
+        if view.usable:
+            boxes = corner_masks(view.original, view.size, region).any(axis=1)
+            if boxes.any():
+                hits.append((view, boxes))
+    if not hits:
+        return np.zeros(4, dtype=int)
+    selected, masks = zip(*hits)
+    groups = pose_groups(selected, board)
+    covered = np.zeros((len(hits), 4), dtype=bool)
+    np.logical_or.at(covered, groups, masks)
+    return covered.sum(axis=0)
 
 
 def _pose(board, angles, center):
@@ -170,7 +192,75 @@ def _edge_poses(fit, zone, scale, needed_pitch):
             yield 0, 6 if right else -6, 0, depth
 
 
-def _placements(fit, attempts, progress, basis):
+def _partial_placements(fit, zone, budget, needed_pitch, measured):
+    """Aim a ChArUco crossing at the box, allowing the outer print to leave the sensor."""
+    board, size = fit.board, np.asarray(fit.size)
+    far = np.array([zone % 2, zone // 2])
+    lo, hi = corner_box(size, fit.settings.region, zone)
+    # Leave room toward the sensor edges for both markers that identify a crossing.
+    # At higher resolutions there is room to move farther into the box.
+    inset = np.clip((needed_pitch + 9) / (hi - lo), 0.2, 0.8)
+    # Spread repeat visits over the box. Choose the spot farthest from actual
+    # detections, accounting for any hand placement error on previous shots.
+    insets = np.array([(inset + 0.8) / 2, [0.8, inset[1]], [inset[0], 0.8]])
+    aims = lo + np.where(far, 1 - insets, insets) * (hi - lo)
+    aim = aims[0]
+    if len(measured):
+        distances = np.linalg.norm(aims[:, None] - measured, axis=2)
+        aim = aims[distances.min(axis=1).argmax()]
+    ray = unit_rays(fit, aim[None], partial=True)[0]
+    if not np.isfinite(ray).all() or ray[2] <= 0:
+        return
+    markers = np.asarray(board.charuco().getObjPoints(), dtype=float)
+    col, row = (markers[:, :, :2].mean(axis=1) / board.square_mm).astype(int).T
+    # Sample both a distant target and a closer one for lenses with strong edge compression.
+    tilts = [(0, 0), (-14, 0), (0, -14), (-12, -12), (14, 0), (0, 14)]
+    anchors = [(2, 1), (1, 2), (2, 2), (3, 2)]
+    for i in range(budget):
+        variant, anchor_index = divmod(i, len(anchors))
+        a, b = tilts[variant % len(tilts)]
+        a, b = a * (1 - 2 * far[1]), b * (1 - 2 * far[0])
+        offset = anchors[anchor_index]
+        anchor = np.where(far, np.array([board.columns, board.rows]) - offset, offset)
+        if np.any(anchor <= 0) or np.any(anchor >= [board.columns, board.rows]):
+            continue
+        # Board mm to camera mm. Translate the chosen interior ID onto the desired ray.
+        point = np.r_[anchor * board.square_mm, 0.0]
+        point = bent_points(point[None], board, _expected_bow(fit))[0]
+        factor = 1.4 if variant < len(tilts) else 1.12
+        pitch = max(needed_pitch * factor, min(size) * 0.065)
+        depth = min(fit.params[:2]) * board.square_mm / pitch
+        pose, rot = _pose(board, (a, b, 0), np.zeros(3))
+        pose[3:] = ray * (depth / ray[2]) - rot @ point
+        if (markers @ rot[2] + pose[5]).min() <= 0:
+            continue
+        mesh = project_board(board, size, pose, fit)
+        if not np.isfinite(mesh).all() or (np.abs(mesh) > 3 * size).any():
+            continue
+        if ((mesh >= 0) & (mesh < size)).all():
+            continue
+        uv = project_board(board, size, pose, fit, mesh=markers)
+        # Require the complete black border, decoder margin and minimum module size
+        # for both diagonal neighbors. Use the actual pattern, including legacy IDs.
+        side = np.linalg.norm(uv - np.roll(uv, 1, axis=1), axis=2).min(axis=1)
+        pitches = side * board.square_mm / board.marker_mm
+        readable = ((uv >= 5) & (uv <= size - 6)).all(axis=(1, 2)) & (pitches >= needed_pitch)
+        grid = np.zeros((board.rows, board.columns), dtype=int)
+        grid[row, col] = readable
+        neighbors = grid[:-1] + grid[1:]
+        ids = np.flatnonzero(neighbors[:, :-1] + neighbors[:, 1:] == 2)
+        if len(ids) < max(MIN_CORNERS, 0.4 * board.corner_count):
+            continue
+        xy = mesh[1:-1, 1:-1].reshape(-1, 2)[ids]
+        if (
+            not ((xy >= 0) & (xy < size)).all()
+            or not corner_masks(xy, size, fit.settings.region)[zone].any()
+        ):
+            continue
+        yield pose, rot, xy, ids, float(pitches[readable].min())
+
+
+def _placements(fit, attempts, progress, basis, *, live_boxes=None):
     """Sample a physically feasible family near each corner of the requested area."""
     board, size = fit.board, np.array(fit.size)
     cfg = fit.settings
@@ -193,15 +283,51 @@ def _placements(fit, attempts, progress, basis):
     margin = max(6, round(min(min(size) * 0.025, spare / 2)))
     rng = np.random.default_rng(cfg.seed)
     points = board.points(np.arange(board.corner_count))
-    # Very large targets need only a sample of points to rank poses.
-    sample = points[np.linspace(0, len(points) - 1, min(len(points), 300), dtype=int)]
     area = np.array(cfg.region).reshape(2, 2)
     center = np.r_[np.array(board.size_mm) * 0.5, np.atleast_1d(_expected_bow(fit))[0]]
     candidates = []
+    live = live_boxes is not None
+    partial = min(48, attempts // 2) if live and board.kind == "charuco" else 0
+
+    def add(zone, pose, rot, roll, uv, pitch, ids=None):
+        coords = relative(uv, size, cfg.region)
+        far = np.array([zone % 2, zone // 2])
+        distance = float(np.min(np.max(abs(coords - far), axis=1)))
+        if distance > 0.24:
+            return
+        hits = corner_masks(uv, size, cfg.region).sum(axis=1)
+        offset = np.where(far, 1 - coords, coords)
+        clearance = np.minimum(offset, 0.1 - offset) * (area[1] - area[0]) * size
+        # Very large targets need only a sample of the visible points to rank poses.
+        visible = points if ids is None else points[ids]
+        sample = visible[np.linspace(0, len(visible) - 1, min(len(visible), 300), dtype=int)]
+        info = _candidate_info(fit, sample, pose, basis, len(visible) / len(sample))
+        if not np.isfinite(info).all():
+            return
+        spec = {
+            "target": CORNERS[zone],
+            "zone": zone,
+            "pose": pose.tolist(),
+            "tilt_deg": float(np.rad2deg(np.arccos(rot[2, 2]))),
+            "roll_deg": float(roll),
+            "center_z_mm": float(rot[2] @ center + pose[5]),
+            "min_pitch_px": pitch,
+            "added": hits.tolist(),
+            "nearest_fraction": distance,
+            "clearance_px": max(0.0, float(clearance.min(axis=1).max())),
+        }
+        if ids is not None:
+            spec["visible_ids"] = ids.tolist()
+        candidates.append((spec, info))
+
     for zone in range(4):
         right, lower = zone % 2, zone // 2
         seeds = _edge_poses(fit, zone, scale, needed_pitch)
-        for i in range(attempts):
+        if live:
+            # Give all four regions the same range of tilts. Vary them as the
+            # session grows, so an already saved outline has alternatives.
+            rng = np.random.default_rng([cfg.seed, len(fit.views)])
+        for i in range(attempts - partial):
             if progress and i % 24 == 0:
                 progress(zone * attempts + i, 4 * attempts, f"Planning · {CORNERS[zone].lower()}")
             a, b = rng.uniform(-42, 42, 2)
@@ -210,6 +336,14 @@ def _placements(fit, attempts, progress, basis):
             seed = next(seeds, None) if i < attempts // 2 else None
             if seed is not None:
                 a, b, roll, depth = seed
+            elif live and i % 3:
+                a, b = rng.uniform(-28, 28, 2)
+                roll = rng.uniform(-12, 12)
+                depth = scale * rng.uniform(1.14, 1.8)
+                if right:
+                    b, roll = -b, -roll
+                if lower:
+                    a, roll = -a, -roll
             pose, rot = _pose(board, [a, b, roll], np.array([0.0, 0.0, depth]))
             tilt = np.rad2deg(np.arccos(rot[2, 2]))
             if seed is None and not 16 <= tilt <= 46:
@@ -244,29 +378,11 @@ def _placements(fit, attempts, progress, basis):
             pitch = min(float(np.min(np.linalg.norm(np.diff(xy, axis=k), axis=2))) for k in (0, 1))
             if pitch < needed_pitch:
                 continue
-            coords = relative(uv, size, cfg.region)
-            distance = float(np.min(np.max(abs(coords - [right, lower]), axis=1)))
-            hits = corner_masks(uv, size, cfg.region).sum(axis=1)
-            if distance > 0.24:
-                continue
-            offset = np.where([right, lower], 1 - coords, coords)
-            clearance = np.minimum(offset, 0.1 - offset) * (area[1] - area[0]) * size
-            info = _candidate_info(fit, sample, pose, basis, len(points) / len(sample))
-            if not np.isfinite(info).all():
-                continue
-            spec = {
-                "target": CORNERS[zone],
-                "zone": zone,
-                "pose": pose.tolist(),
-                "tilt_deg": float(tilt),
-                "roll_deg": float(roll),
-                "center_z_mm": float(rot[2] @ center + pose[5]),
-                "min_pitch_px": pitch,
-                "added": hits.tolist(),
-                "nearest_fraction": distance,
-                "clearance_px": max(0.0, float(clearance.min(axis=1).max())),
-            }
-            candidates.append((spec, info))
+            add(zone, pose, rot, roll, uv, pitch)
+        if partial:
+            poses = _partial_placements(fit, zone, partial, needed_pitch, live_boxes[zone])
+            for pose, rot, uv, ids, pitch in poses:
+                add(zone, pose, rot, 0, uv, pitch, ids)
     return candidates
 
 
@@ -277,7 +393,83 @@ def _spread(info, metric):
     return np.sqrt(np.maximum(0, np.trace(solution, axis1=-1, axis2=-2)))
 
 
-def plan_views(fit, progress=None, *, attempts=320):
+def _live_choices(fit, candidates, info, metric):
+    """Rank alternative next shots against the same measured session.
+
+    Keep the offline guide's sequential variance forecasts separate. Live
+    capture only takes one shot before replanning, often at a different pose.
+    """
+    region, size = fit.settings.region, fit.size
+    support = np.zeros(96, dtype=int)
+    recent = []
+    for view in fit.views:
+        cells = np.unique(cell_indices(view.original, size, region))
+        support[cells[cells >= 0]] += 1
+        center = view.original.mean(axis=0, keepdims=True)
+        recent.append(cell_indices(center, size, region, 2, 2)[0])
+    points = np.vstack([view.original for view in fit.views])
+    zones = counts(cell_indices(points, size, region, 2, 2), 2, 2).ravel()
+    box_poses = corner_pose_counts(fit.views, fit.board, region)
+    needed = corner_pose_goal(fit.board)
+    spread = _spread(info + np.stack([m for _, m in candidates]), metric)
+    improvement = np.maximum(0, 1 - spread / _spread(info, metric))
+    best = {}
+    for (spec, _), benefit in zip(candidates, improvement):
+        zone = spec["zone"]
+        _, goal = guide_target(fit.board, size, spec, fit)
+        distance = min(pose_distance(goal, v, fit.board) for v in fit.views)
+        # Leave a margin for hand positioning and shifts in the quick fit.
+        # A barely novel prediction often becomes a duplicate on detection.
+        if distance < 2 * MIN_CAPTURE_DISTANCE:
+            continue
+        cells = np.unique(cell_indices(goal.pixels, size, region))
+        hits = support[cells[cells >= 0]]
+        if not len(hits):
+            continue
+        # An empty cell is worth a full observation. A cell seen in three
+        # different photos is worth a quarter, regardless of marker density.
+        gain = np.sum(1 / (1 + hits))
+        # A large tilted board can reach one edge with its center still in
+        # another quadrant. Prefer an unambiguous placement for area targets.
+        center = goal.pixels.mean(axis=0, keepdims=True)
+        centered = cell_indices(center, size, region, 2, 2)[0] == zone
+        novelty = min(1.0, distance / (4 * MIN_CAPTURE_DISTANCE))
+        complete = box_poses[zone] >= needed
+        fills = not complete and bool(spec["added"][zone])
+        clearance = min(1.0, spec["clearance_px"] / (0.01 * min(size)))
+        # Favor a forgiving box hit when one is needed, then reward useful
+        # coverage, separation from existing poses and expected precision.
+        score = gain * (0.5 + 0.5 * novelty) * (1 + benefit)
+        if fills:
+            score *= 1 + clearance
+        key = (fills, centered, score)
+        if zone not in best or key > best[zone][0]:
+            best[zone] = key, dict(spec, area=bool(complete), new_cells=int(sum(hits == 0)))
+
+    def priority(zone):
+        (fills, _, score), _ = best[zone]
+        # Break runs on one half even if the two boxes there keep being
+        # missed. Prefer the attainable box with the fewest distinct poses.
+        share = zones[zone] / max(1, zones.sum())
+        repeated = recent[-1] == zone
+        same_side = any(
+            all(z >= 0 and (z & axis) == (zone & axis) for z in recent[-2:]) for axis in (1, 2)
+        )
+        return (
+            not same_side,
+            not repeated,
+            fills,
+            -int(box_poses[zone]) if fills else 0,
+            score / (0.1 + share),
+        )
+
+    shots = [best[z][1] for z in sorted(best, key=priority, reverse=True)]
+    if not shots:
+        raise ValueError("All candidate poses are already covered. Change distance or tilt.")
+    return shots
+
+
+def plan_views(fit, progress=None, *, attempts=320, live=False):
     """Greedy, pose-marginalized predictions. No synthetic pixels enter the fit."""
     if type(attempts) is not int or attempts < 1:
         raise ValueError("Use a positive number of candidate poses.")
@@ -285,14 +477,15 @@ def plan_views(fit, progress=None, *, attempts=320):
     basis, metric, retained = _planning_basis(fit)
     info = np.eye(len(metric))
     baseline = float(_spread(info, metric))
-    candidates = _placements(fit, attempts, progress, basis)
+    points = np.vstack([v.original if live else v.pixels for v in fit.views])
+    boxes = corner_masks(points, fit.size, cfg.region)
+    live_boxes = [points[mask] for mask in boxes] if live else None
+    candidates = _placements(fit, attempts, progress, basis, live_boxes=live_boxes)
     if not candidates:
         raise ValueError(
-            "No reliable full-board placement found. Try larger printed features or higher resolution."
+            "No reliable placement found. Try larger printed features or higher resolution."
         )
-    counts = corner_masks(np.vstack([v.pixels for v in fit.views]), fit.size, cfg.region).sum(
-        axis=1
-    )
+    box_counts = boxes.sum(axis=1)
     result = {
         "candidates": len(candidates),
         "attempts": 4 * attempts,
@@ -301,9 +494,12 @@ def plan_views(fit, progress=None, *, attempts=320):
         "expected_bow_mm": _expected_bow(fit),
         "planning_modes": len(metric),
         "variance_retained": min(1.0, retained),
-        "before": counts.tolist(),
+        "before": box_counts.tolist(),
         "suggestions": [],
     }
+    if live:
+        result["suggestions"] = _live_choices(fit, candidates, info, metric)
+        return result
     # When a region is hard to reach, prefer a near miss to claiming false coverage.
     for zone in range(4):
         group = [s for s, _ in candidates if s["zone"] == zone]
@@ -332,7 +528,7 @@ def plan_views(fit, progress=None, *, attempts=320):
         pool = [
             i
             for i, (s, _) in enumerate(candidates)
-            if counts[s["zone"]] == 0 and s["added"][s["zone"]]
+            if box_counts[s["zone"]] == 0 and s["added"][s["zone"]]
         ]
         # A pose judged as a duplicate by live capture cannot be the next goal.
         order = sorted(range(len(candidates)), key=lambda j: spread[j])
@@ -346,9 +542,11 @@ def plan_views(fit, progress=None, *, attempts=320):
             break
         seen.append(goal)
         info += contribution
-        spec.update(before=counts.tolist(), predicted_spread_ratio=float(spread[index] / baseline))
-        counts += spec["added"]
-        spec["after"] = counts.tolist()
+        spec.update(
+            before=box_counts.tolist(), predicted_spread_ratio=float(spread[index] / baseline)
+        )
+        box_counts += spec["added"]
+        spec["after"] = box_counts.tolist()
         result["suggestions"].append(spec)
         candidates = [(s, m) for s, m in candidates if s["zone"] != spec["zone"]]
     if not result["suggestions"]:

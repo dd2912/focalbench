@@ -31,6 +31,9 @@ PATHS = {
     "play": "M6 4l13 8-13 8Z",
     "export": "M12 15V3M7 10l5 5 5-5 M4 15v5h16v-5",
     "fit": "M4 10V4h6M14 4h6v6M20 14v6h-6M10 20H4v-6",
+    "expand": "M4 10V4h6M14 4h6v6M20 14v6h-6M10 20H4v-6 M4 4l5 5M20 20l-5-5",
+    "split": "M3 5h18v14H3Z M12 2v20 M6 8v8 M9 8v8",
+    "collapse": "M3 9h6V3 M15 3v6h6 M21 15h-6v6 M9 21v-6H3 M3 3l6 6M21 21l-6-6",
     "cube": "M12 2l9 5v10l-9 5-9-5V7Z M3 7l9 5 9-5 M12 12v10",
     "photo": "M3 4h18v16H3Z M3 17l5-5 3 3 4-5 6 6 M10 8a1 1 0 1 1-2 0a1 1 0 1 1 2 0",
     "reset": "M3 10a9 9 0 1 1 2 8 M3 4v6h6",
@@ -127,6 +130,20 @@ QPushButton#primary {background: #007d78; color: #ffffff; border-color: #007d78;
 QPushButton#primary:hover {background: #006c68;}
 QPushButton#link, QPushButton#tool {border: none; padding: 4px 6px; background: transparent; color: #007d78;}
 QPushButton#link:hover, QPushButton#tool:hover {background: #e3f3f1;}
+QPushButton#photoView {border-color: transparent; padding: 4px 7px; color: #425e73;}
+QPushButton#photoView:hover {background: #eef5f7;}
+QPushButton#photoView:checked {background: #dff5ef; border-color: #88cec1; color: #006760;}
+QPushButton#photoView:focus {border-color: #008980;}
+QPushButton#captureZone {font-size: 12px; padding: 5px 3px; color: #365268;}
+QPushButton#captureZone:checked {background: #def6ef; border-color: #008980; color: #006760; font-weight: 650;}
+QPushButton#captureZone:disabled {background: #f3f7f9; border-color: #e6edf2; color: #566d7e;}
+QCheckBox#overlay {spacing: 5px;}
+QSpinBox#errorScale {padding: 3px 5px; font-weight: 600; color: #006760;}
+QSlider#errorScale::groove:horizontal {height: 4px; background: #dfe8ed; border-radius: 2px;}
+QSlider#errorScale::sub-page:horizontal {background: #007d78; border-radius: 2px;}
+QSlider#errorScale::handle:horizontal {
+ background: #007d78; width: 14px; margin: -5px 0; border-radius: 7px;}
+QSlider#errorScale::handle:horizontal:hover {background: #00978c;}
 QPushButton#checkRow {text-align: left; padding: 5px 9px; background: #eef6f6; color: #006860; border: 1px solid transparent;}
 QPushButton#checkRow[attention="true"] {background: #fff4e4; color: #894506;}
 QPushButton#checkRow:hover {border-color: #73aba9;}

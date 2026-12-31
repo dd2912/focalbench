@@ -27,7 +27,6 @@ from ..quality import (
     CORNERS,
     assessment,
     checklist_mask,
-    corner_masks,
     highest_p95,
     projection_samples,
     training_support,
@@ -36,6 +35,7 @@ from ..selection import eligible_alternatives
 from .dialogs import MODELS, note
 from .errors import ErrorGuide
 from .image import ValidationPhoto
+from .runs import RunComparison
 from .style import box, button, frame, label
 
 NAVY = "#102639"
@@ -136,18 +136,16 @@ class SpatialMap(QWidget):
         self.samples = None
         self.focused = None
 
-    def display(self, fit, page, choice, show_board):
+    def display(self, fit, page, choice, show_board, *, run_shift=None):
         self.fit = fit
         self.page = page
         self.indirect = None
         self.low = 0.0
         self.empty = "Run a stability check to see the resampled fits."
         self.field = self.overlay = self.heat = self.observations = None
-        self.planned = None
         self.targets.clear()
         self.unsetCursor()
         self.separate = choice == 3
-        self.zone = None
         self.legend = ""
         self.unit = "px"
         self.high = max(fit.settings.tolerance_px * 2, 1e-5)
@@ -155,17 +153,15 @@ class SpatialMap(QWidget):
         if page == 0:
             self.legend = f"Teal dots · {len(fit.errors):,} measured points"
             shots = data.get("guide", {}).get("suggestions", [])
-            if shots:
+            if shots and show_board:
                 spec = shots[max(0, choice)]
-                self.zone = spec["zone"]
-                if show_board:
-                    self.overlay = project_board(fit.board, fit.size, np.array(spec["pose"]), fit)
-                    pts = self.overlay[1:-1, 1:-1].reshape(-1, 2)
-                    self.planned = pts[corner_masks(pts, fit.size, fit.settings.region)[self.zone]]
-                    if len(self.planned):
-                        self.legend += "      Gold rings · predicted crossings in the selected box"
+                self.overlay = project_board(fit.board, fit.size, np.array(spec["pose"]), fit)
+                self.legend += "      Gold outline · suggested pose"
         elif page == 1:
-            if choice == 1:
+            if run_shift is not None:
+                self.field = run_shift
+                self.legend = "Shift from baseline · one rotation removed"
+            elif choice == 1:
                 self.empty = "Projection uncertainty is unavailable for this fit."
                 if fit.covariance is not None:
                     if self.samples is None:
@@ -363,10 +359,6 @@ class SpatialMap(QWidget):
             p.drawPoints(QPolygonF([QPointF(*pt) for pt in pixel]))
             if self.overlay is not None:
                 draw_target(p, points_on_screen(self.overlay, sensor, size), f.board)
-                for xy in points_on_screen(self.planned, sensor, size):
-                    for color, width in ((NAVY, 5), (AMBER, 2.5)):
-                        p.setPen(QPen(QColor(color), width))
-                        p.drawEllipse(QPointF(*xy), 6, 6)
                 if self.focused is not None:
                     p.setClipping(False)
                     p.setBrush(Qt.NoBrush)
@@ -385,18 +377,12 @@ class SpatialMap(QWidget):
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(QColor("#91abbf"), 1))
         p.drawRect(area)
-        for i in range(4):
-            x = area.x() + 0.9 * (i % 2) * area.width()
-            y = area.y() + 0.9 * (i // 2) * area.height()
-            r = QRectF(x, y, 0.1 * area.width(), 0.1 * area.height())
-            p.setPen(
-                QPen(
-                    QColor(AMBER if self.zone == i else "#e5f2f8"),
-                    2.5 if self.zone == i else 1.2,
-                    Qt.SolidLine if self.zone == i else Qt.DashLine,
-                )
-            )
-            p.drawRect(r)
+        if self.page != 0:
+            p.setPen(QPen(QColor("#e5f2f8"), 1.2, Qt.DashLine))
+            for i in range(4):
+                x = area.x() + 0.9 * (i % 2) * area.width()
+                y = area.y() + 0.9 * (i // 2) * area.height()
+                p.drawRect(QRectF(x, y, 0.1 * area.width(), 0.1 * area.height()))
         if self.page == 1:
             p.drawRect(
                 QRectF(
@@ -648,6 +634,7 @@ class Review(QWidget):
             "Coverage",
             "Lens comparison",
             "Explain errors",
+            "Compare runs",
         ):
             self.tabs.addTab(name)
         layout.addWidget(self.tabs)
@@ -659,6 +646,9 @@ class Review(QWidget):
         self.stack.addWidget(self.comparison)
         self.guide = ErrorGuide(self)
         self.stack.addWidget(self.guide)
+        self.runs = RunComparison(window, SpatialMap())
+        self.runs.map.guide_here.connect(self.guide_here)
+        self.stack.addWidget(self.runs)
         row = box(main, row=True, gap=16, margin=13)
         self.canvas = SpatialMap()
         self.canvas.inspect.connect(self.inspect_cell)
@@ -692,13 +682,16 @@ class Review(QWidget):
         controls.addWidget(self.detail)
         controls.addStretch()
         self.action = button("", self.perform, role="primary")
-        self.capture = button("Open live capture", window.capture)
+        self.capture = button(
+            "Open live capture", lambda: window.capture(preferred=self.choice.currentIndex())
+        )
         self.weakest = button("Guide me to the peak", self.guide_peak)
         controls.addWidget(self.weakest)
         controls.addWidget(self.capture)
         controls.addWidget(self.action)
         row.addWidget(panel)
         bottom = frame("soft")
+        self.footer = bottom
         line = box(bottom, row=True, margin=(12, 8, 12, 8), gap=10)
         self.summary = label("", "muted")
         self.summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -712,6 +705,7 @@ class Review(QWidget):
 
     def display(self, fit):
         if self.fit is not fit:
+            self.runs.display(fit)
             self.canvas.samples = None
             self.canvas.focused = None
             self.map_index = 0
@@ -751,6 +745,9 @@ class Review(QWidget):
             return
         self.canvas.focused = None
         self.stack.setCurrentIndex(max(0, index - 2))
+        comparing = self.stack.currentWidget() is self.runs
+        self.footer.setVisible(not comparing)
+        self.validate.setVisible(not comparing)
         data = self.fit.diagnostics
         w, h = self.fit.size
         status = f"{w} × {h} px    ·    {len(self.fit.views)} views    ·    {MODELS[self.fit.settings.model]}"
@@ -760,6 +757,8 @@ class Review(QWidget):
             status += "    ·    No independent validation yet"
         self.summary.setToolTip(status)
         self.summary.setText(status)
+        if comparing:
+            self.runs.show_map()
         if index >= 3:
             return
         with QSignalBlocker(self.choice):
@@ -848,17 +847,15 @@ class Review(QWidget):
                     ("Board tilt", f"{spec['tilt_deg']:.1f}°"),
                     ("Roll", f"{spec['roll_deg']:.1f}°"),
                     ("Center depth", f"{spec['center_z_mm']:.0f} mm"),
-                    ("Points if captured", f"{spec['before'][zone]} → {spec['after'][zone]}"),
+                    ("Estimated corner points", f"{spec['before'][zone]} → {spec['after'][zone]}"),
                     ("Smallest square", f"{spec['min_pitch_px']:.1f} px"),
                 ]
                 ratio = spec["predicted_spread_ratio"]
                 noun = "view" if i == 0 else "views"
                 desc = (
-                    f"Get a detected point inside the gold box. Estimated corner uncertainty "
+                    f"Match the board outline and hold still. Estimated corner uncertainty "
                     f"drops by {1 - ratio:.0%} after {i + 1} {noun}. Replan after capture."
                 )
-                if not spec["added"][zone]:
-                    desc = "No crossing is predicted in this box. A sharp edge view may still help. Save it manually or try higher resolution."
                 if self.canvas.focused is not None and self.overlay.isChecked():
                     point, nearest = self.canvas.focused
                     distance = np.linalg.norm(point - nearest)

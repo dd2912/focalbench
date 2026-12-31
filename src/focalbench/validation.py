@@ -209,21 +209,29 @@ def measure_span(camera, board, view, reference):
 def validate(report, paths, progress=None, *, reference=None, board=None):
     """Freeze all lens parameters and use the same original detector for every comparison."""
     camera = _camera(report)
+    if reference and max(reference.first, reference.second) >= (board or camera.board).corner_count:
+        raise ValueError("Reference corner ID outside the target.")
+    options = {"refine": True} if camera.settings.refine else {}
+    if camera.settings.recover_markers:
+        options["recover_markers"] = True
+    views = detect_files(paths, board or camera.board, progress, **options)
+    return _validate_views(report, camera, views, progress, reference=reference, board=board)
+
+
+def _validate_views(report, camera, views, progress, *, reference=None, board=None):
+    """Score previously detected observations without changing their coordinates."""
     # An independent reference print has its own dimensions and must be flat.
     frozen = bool(camera.settings.shared_terms and reference is None and board is None)
     bow = camera.bow_mm if frozen else 0.0
     board = board or camera.board
-    if reference and max(reference.first, reference.second) >= board.corner_count:
-        raise ValueError("Reference corner ID outside the target.")
     accepted, skipped, all_errors, positions, disjoint = [], [], [], [], []
     validation_views = []
     separate_positions = []
     checks, unavailable, refined = [], [], []
-    seen = camera.signatures
-    options = {"refine": True} if camera.settings.refine else {}
-    if camera.settings.recover_markers:
-        options["recover_markers"] = True
-    for source_index, view in enumerate(detect_files(paths, board, progress, **options)):
+    seen = camera.signatures.copy()
+    for source_index, view in enumerate(views):
+        if progress:
+            progress(source_index, len(views), f"Checking {view.path.name}")
         try:
             if not view.usable:
                 raise ValueError(view.problem)

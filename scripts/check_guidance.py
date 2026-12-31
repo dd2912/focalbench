@@ -78,9 +78,7 @@ def score(fit, k, d, *, noise=0, seed=117):
     for spec, frame in render_poses(fit, k, d, specs, noise=noise, seed=seed):
         zone = spec["zone"]
         _, goal = guide_target(fit.board, fit.size, spec, fit)
-        ok, reason = check_frame(
-            frame, fit.board, fit.views, frame.view, goal, corner=(fit.settings.region, zone)
-        )
+        ok, reason = check_frame(frame, fit.board, fit.views, frame.view, goal)
         hit = corner_masks(frame.view.original, fit.size, fit.settings.region)[zone].any()
         counts[zone] = (spec["added"][zone] > 0, hit, ok and not reason)
     return counts.sum(axis=0)

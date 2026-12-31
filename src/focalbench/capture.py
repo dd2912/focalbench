@@ -10,11 +10,10 @@ import numpy as np
 from .board import View, detect
 from .calibration import MIN_VIEWS, SPLINE_MODELS, calibrate
 from .flex import check_flex
-from .grid import corner_box
 from .guidance import plan_views
 from .measurements import spacing
 from .poses import MIN_CAPTURE_DISTANCE, pose_distance
-from .quality import CORNERS, corner_masks
+from .quality import CORNERS
 
 
 @dataclass
@@ -24,6 +23,22 @@ class Frame:
     contrast: float
     sharpness: float
     pitch_px: float
+
+
+@dataclass
+class SteadyBurst:
+    """Keep just the strongest frame from three consecutive eligible exposures."""
+
+    count: int = 0
+    best: Frame | None = None
+
+    def offer(self, frame: Frame) -> Frame | None:
+        # Compare the same pose over a short interval. The weak gradient
+        # measures contrast along the less distinct axis of a crossing.
+        if self.best is None or frame.sharpness >= self.best.sharpness:
+            self.best = frame
+        self.count += 1
+        return self.best if self.count == 3 else None
 
 
 def inspect_frame(image, board, settings):
@@ -53,54 +68,61 @@ def preview_corner(zone, mirrored):
     return CORNERS[zone ^ 1 if mirrored else zone]
 
 
-def _alignment_prompt(view, goal, tolerance_px, mirrored):
-    """Compare visible IDs in camera pixels and describe the move in preview axes."""
+def alignment(view, goal, board):
+    """Match visible corner IDs in sensor pixels, including partial ChArUco detections."""
     _, ia, ib = np.intersect1d(view.ids, goal.ids, assume_unique=True, return_indices=True)
     if len(ia) < 4:
-        return "Bring more of the target into view."
+        return None
     current, target = view.original[ia], goal.original[ib]
-    delta = target.mean(axis=0) - current.mean(axis=0)
+    start, end = current.mean(axis=0), target.mean(axis=0)
+    a, b = current - start, target - end
+    scale = np.linalg.norm(a) / max(1e-6, np.linalg.norm(b))
+    cross = np.sum(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+    turn = np.degrees(np.arctan2(cross, np.sum(a * b)))
+    if board.kind == "checkerboard":
+        # The same print can be detected in either order, or at quarter
+        # turns for a square grid, just as in pose_distance.
+        period = 90 if board.rows == board.columns else 180
+        turn = (turn + period / 2) % period - period / 2
+    return start, end, scale, turn
+
+
+def _tolerance_px(goal):
+    # A percentage of the frame alone is too permissive for small targets.
+    radius = np.sqrt(np.var(goal.original, axis=0).sum())
+    return min(0.035 * np.hypot(*goal.size), 0.2 * radius)
+
+
+def off_target(view, goal, board):
+    return pose_distance(view, goal, board) * np.hypot(*goal.size) > _tolerance_px(goal)
+
+
+def _alignment_prompt(view, goal, board, mirrored):
+    """Describe the move in preview axes. Image y increases downwards."""
+    match = alignment(view, goal, board)
+    if match is None:
+        return "Bring more of the target into view."
+    start, end, scale, turn = match
+    delta = end - start
     if mirrored:
         delta[0] *= -1
+        turn *= -1
     # If translation alone exceeds the allowed RMS, correct that before tilt.
-    if np.linalg.norm(delta) > tolerance_px:
+    if np.linalg.norm(delta) > _tolerance_px(goal):
         axis = int(np.argmax(np.abs(delta)))
         direction = (("left", "right"), ("up", "down"))[axis][int(delta[axis] > 0)]
         return f"Move the pattern {direction} in the preview."
-    scale = np.linalg.norm(current - current.mean(axis=0)) / max(
-        1e-6, np.linalg.norm(target - target.mean(axis=0))
-    )
     if scale < 0.85:
         return "Move the pattern closer to the camera."
     if scale > 1.15:
         return "Move the pattern farther from the camera."
-    return "Adjust the tilt and rotation to match the outline."
+    if abs(turn) >= 6:
+        direction = "clockwise" if turn > 0 else "counterclockwise"
+        return f"Rotate {abs(turn):.0f}° {direction} in the preview, then match the tilt."
+    return "Adjust the tilt until the rows follow the gold outline."
 
 
-def corner_prompt(view, region, zone, *, mirrored=False):
-    """Find the nearest crossing in camera pixels. Only the directions follow the preview."""
-    if corner_masks(view.original, view.size, region)[zone].any():
-        return ""
-    lo, hi = corner_box(view.size, region, zone)
-    inset = np.minimum(2.0, (hi - lo) / 4)
-    moves = np.clip(view.original, lo + inset, hi - inset) - view.original
-    dx, dy = np.rint(moves[np.argmin(np.linalg.norm(moves, axis=1))]).astype(int)
-    if mirrored:
-        dx = -dx
-    directions = []
-    if dx:
-        directions.append(f"{abs(dx)} px {'left' if dx < 0 else 'right'}")
-    if dy:
-        directions.append(f"{abs(dy)} px {'up' if dy < 0 else 'down'}")
-    box = preview_corner(zone, mirrored).lower()
-    if not directions:
-        return f"Move a detected point inside the {box} box."
-    return f"Fill the {box} box. Move the pattern about {' and '.join(directions)}."
-
-
-def check_frame(
-    frame, board, views, previous=None, goal=None, *, corner=None, camera=None, mirrored=False
-):
+def check_frame(frame, board, views, previous=None, goal=None, *, camera=None, mirrored=False):
     """Return manual eligibility and separate, stricter reasons to defer auto-save."""
     v = frame.view
     if not v.usable:
@@ -108,8 +130,12 @@ def check_frame(
     if views and views[0].size != v.size:
         w, h = views[0].size
         return False, f"Use {w} × {h} px to append to this session."
-    if any(pose_distance(v, used, board) < MIN_CAPTURE_DISTANCE for used in views):
-        return False, "Similar pose already saved. Change the angle or position."
+    duplicate = any(pose_distance(v, used, board) < MIN_CAPTURE_DISTANCE for used in views)
+    if duplicate:
+        move = "Change the angle or position."
+        if goal is not None and off_target(v, goal, board):
+            move = _alignment_prompt(v, goal, board, mirrored)
+        return False, f"Similar pose already saved. {move}"
     if frame.contrast < 45:
         return True, "Low contrast. Check exposure and lighting."
     if frame.sharpness < 5:
@@ -118,15 +144,8 @@ def check_frame(
         return True, "Small squares. Move closer."
     if camera is not None and check_flex(v, board, camera, camera.shared_bow_mm):
         return True, "Possible flex or motion. Mount the whole print flat and hold it still."
-    if goal is not None:
-        # A percentage of the frame alone is too permissive for small targets.
-        diagonal_px = np.hypot(*v.size)
-        radius = np.sqrt(np.var(goal.original, axis=0).sum()) / diagonal_px
-        tolerance = min(0.035, 0.2 * radius)
-        if pose_distance(v, goal, board) > tolerance:
-            return True, _alignment_prompt(v, goal, tolerance * diagonal_px, mirrored)
-    if corner is not None and (prompt := corner_prompt(v, *corner, mirrored=mirrored)):
-        return True, prompt
+    if goal is not None and off_target(v, goal, board):
+        return True, _alignment_prompt(v, goal, board, mirrored)
     if previous is None or pose_distance(v, previous, board) > 0.002:
         return True, "Hold the target still."
     return True, ""
@@ -143,7 +162,7 @@ def replan(views, board, settings, progress):
     fit = calibrate(views, board, cfg, progress)
     if any(w.startswith(("Little change", "Unusual", "Radial", "Rational")) for w in fit.warnings):
         raise ValueError("More tilt variation needed. Follow the starting poses.")
-    return fit, plan_views(fit, progress, attempts=64)["suggestions"]
+    return fit, plan_views(fit, progress, attempts=96, live=True)["suggestions"]
 
 
 def store_frame(frame, folder):

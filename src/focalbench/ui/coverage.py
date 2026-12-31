@@ -50,7 +50,8 @@ class CoverageGrid(QWidget):
         if not indexed:
             self.points = np.empty((0, 2))
             return
-        self.points = np.vstack([v.pixels for _, v in indexed])
+        # Match the live preview to detector coordinates before optional refinement.
+        self.points = np.vstack([v.original if self.compact else v.pixels for _, v in indexed])
         self.boxes = corner_masks(self.points, self.size_px, region).sum(axis=1)
         cells = cell_indices(self.points, self.size_px, region)
         self.grid = counts(cells)
@@ -115,27 +116,30 @@ class CoverageGrid(QWidget):
             lo, hi = np.array(self.region).reshape(2, 2) * [w, h] * scale + origin
             self.area = QRectF(QPointF(*lo), QPointF(*hi))
             dx, dy = (hi - lo) / [12, 8]
+            peak = max(1, self.grid.max())
             for i, j in np.ndindex(self.grid.shape):
                 n = self.grid[i, j]
-                color = (
-                    QColor("#19364a") if not n else QColor("#18746f" if self.compact else "#18505b")
-                )
+                color = QColor("#19364a" if not n else "#18505b")
+                if self.compact and n:
+                    strength = np.sqrt(n / peak)
+                    color = QColor(19, round(76 + 145 * strength), round(86 + 103 * strength))
                 p.fillRect(QRectF(lo[0] + j * dx, lo[1] + i * dy, dx - 1, dy - 1), color)
             p.setRenderHint(QPainter.Antialiasing)
             p.setClipRect(rect)
+            current = ()
+            if self.highlight:
+                current = self.highlight.original if self.compact else self.highlight.pixels
             for points, color, width in (
                 (self.points if not self.compact else (), AQUA, 3),
-                (
-                    self.highlight.pixels if self.highlight else (),
-                    "#ffce70",
-                    2 if self.compact else 5,
-                ),
+                (current, "#ffce70", 2 if self.compact else 5),
             ):
                 if len(points):
                     p.setPen(QPen(QColor(color), width, Qt.SolidLine, Qt.RoundCap))
                     p.drawPoints(
                         QPolygonF([QPointF(*xy) for xy in (points + 0.5) * scale + origin])
                     )
+            if self.compact:
+                return
             p.setClipping(False)
             for zone, n in enumerate(self.boxes):
                 color = QColor(AQUA if n else "#ffce70")

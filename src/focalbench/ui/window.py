@@ -27,6 +27,7 @@ from .. import __version__
 from ..benchmark import benchmark
 from ..board import Board, detect_files, images_in, read_image
 from ..calibration import MIN_VIEWS, Settings
+from ..comparison import paired_validation
 from ..demo import generate
 from ..files import export, load_project, report, save_project
 from ..validation import validate
@@ -251,9 +252,10 @@ class Window(QMainWindow):
     def new(self):
         if self.job:
             return
+        self.review.runs.clear_baseline()
         self.views = []
         self.sidebar.table.setRowCount(0)
-        self.workspace.image.canvas.clear()
+        self.workspace.image.clear()
         self.workspace.scene.display(None, None)
         self.project = self.demo_dir = None
         self.is_demo = False
@@ -356,13 +358,25 @@ class Window(QMainWindow):
         if append and not self.is_demo:
             files = list(dict.fromkeys([v.path for v in self.views] + files))
             exclusions = self.exclusions()
-        self.detect_set(self.board, self.settings, files, exclusions)
+        self.detect_set(
+            self.board, self.settings, files, exclusions, keep_baseline=append and not self.is_demo
+        )
 
     def sample(self):
         self.detect_set(Board(), Settings(mode=self.settings.mode), [], set(), demo=True, auto=True)
 
     def detect_set(
-        self, board, settings, paths, exclusions, demo=False, auto=False, project=None, current=0
+        self,
+        board,
+        settings,
+        paths,
+        exclusions,
+        demo=False,
+        auto=False,
+        project=None,
+        current=0,
+        *,
+        keep_baseline=False,
     ):
         if not paths and not demo:
             self.error("No image paths to open.")
@@ -375,6 +389,8 @@ class Window(QMainWindow):
             return views, temp
 
         def apply(result):
+            if not keep_baseline:
+                self.review.runs.clear_baseline()
             self.views, temp = result
             self.demo_dir = (temp or self.demo_dir) if demo else None
             self.board, self.settings = board, settings
@@ -459,7 +475,7 @@ class Window(QMainWindow):
             current = self.sidebar.table.currentRow()
             row = next((i for i in recovered if i > current), recovered[0])
             self.sidebar.table.selectRow(row)
-            self.workspace.image.mode.setCurrentText("Corners")
+            self.workspace.image.show_overlay("Corners")
             self.workspace.image.canvas.inspect_grid()
 
     def configure(self, settings):
@@ -472,6 +488,7 @@ class Window(QMainWindow):
                 demo=self.is_demo,
                 project=self.project,
                 current=self.sidebar.table.currentRow(),
+                keep_baseline=True,
             )
             return
         self.settings = settings
@@ -656,12 +673,12 @@ class Window(QMainWindow):
 
             self.run(lambda progress: benchmark(case, progress), apply)
 
-    def capture(self):
+    def capture(self, *, preferred=None):
         if self.job:
             return
         from .capture import CaptureDialog
 
-        dialog = CaptureDialog(self)
+        dialog = CaptureDialog(self, preferred=preferred)
         if dialog.exec() and dialog.saved:
             paths = dialog.saved
             exclusions = set()
@@ -676,6 +693,7 @@ class Window(QMainWindow):
                 auto=True,
                 project=self.project if dialog.append.isChecked() else None,
                 current=len(paths) - 1,
+                keep_baseline=dialog.append.isChecked(),
             )
 
     def inspect(self, row):
@@ -714,7 +732,7 @@ class Window(QMainWindow):
         self.inspect_page()
         self.select_fit(index)
         panel = self.workspace.image
-        panel.mode.setCurrentText("Residuals")
+        panel.show_overlay("Residuals")
         if point is None:
             panel.canvas.reset()
         else:
@@ -733,6 +751,33 @@ class Window(QMainWindow):
 
     def validate_photos(self):
         self._validate(sample=self.sample_validation)
+
+    def test_runs(self):
+        runs = self.review.runs
+        if self.job or not self.fit or not runs.baseline or runs.baseline is self.fit:
+            return
+        sample = self.sample_validation
+        if not sample:
+            paths, _ = QFileDialog.getOpenFileNames(
+                self, "Compare both runs on new photos of the same print", "", IMAGE_FILTER
+            )
+            if not paths:
+                return
+
+        def work(progress):
+            temp = TemporaryDirectory(prefix="focalbench-pair-") if sample else None
+            sources = generate(temp.name, progress, validation=True) if temp else images_in(paths)
+            result = paired_validation(runs.baseline, self.fit, sources, progress)
+            result["synthetic_sample"] = sample
+            return temp, sources, result
+
+        def apply(checked):
+            runs.show_results(*checked)
+            self.message(
+                "Comparison", "Both runs tested. The active fit and its validation are unchanged."
+            )
+
+        self.run(work, apply)
 
     def check_flat_print(self):
         self._validate(board=self.board)

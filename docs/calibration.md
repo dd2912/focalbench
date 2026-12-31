@@ -26,6 +26,7 @@ Each pose maps board coordinates into camera coordinates. Translation uses the s
 import cv2 as cv
 import numpy as np
 
+
 def camera_center_in_board_mm(view):
     R = cv.Rodrigues(np.array(view["rvec_rad"]))[0]
     t = np.array(view["tvec_mm"])

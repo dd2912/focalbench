@@ -1,18 +1,30 @@
 # FocalBench
 
-[![Download FocalBench for Windows x64 (ZIP)](docs/download-windows.svg)](https://github.com/dd2912/focalbench/releases/download/v0.3.0/FocalBench-0.3.0-windows-x64.zip)
-[![Download FocalBench for macOS on Apple silicon (ZIP)](docs/download-macos-arm64.svg)](https://github.com/dd2912/focalbench/releases/download/v0.3.0/FocalBench-0.3.0-macos-arm64.zip)
-[![Download FocalBench for macOS on Intel (ZIP)](docs/download-macos-intel.svg)](https://github.com/dd2912/focalbench/releases/download/v0.3.0/FocalBench-0.3.0-macos-x86_64.zip)
-[![Download AppImage for Linux x86-64](docs/download-appimage.svg)](https://github.com/dd2912/focalbench/releases/download/v0.3.0/FocalBench-0.3.0-x86_64.AppImage)
-[![Download Flatpak for Linux x86-64](docs/download-flatpak.svg)](https://github.com/dd2912/focalbench/releases/download/v0.3.0/FocalBench-0.3.0-x86_64.flatpak)
+[![Download FocalBench for Windows x64 (ZIP)](docs/download-windows.svg)](https://github.com/dd2912/focalbench/releases/download/v1.0.0/FocalBench-1.0.0-windows-x64.zip)
+[![Download FocalBench for macOS on Apple silicon (ZIP)](docs/download-macos-arm64.svg)](https://github.com/dd2912/focalbench/releases/download/v1.0.0/FocalBench-1.0.0-macos-arm64.zip)
+[![Download FocalBench for macOS on Intel (ZIP)](docs/download-macos-intel.svg)](https://github.com/dd2912/focalbench/releases/download/v1.0.0/FocalBench-1.0.0-macos-x86_64.zip)
+[![Download AppImage for Linux x86-64](docs/download-appimage.svg)](https://github.com/dd2912/focalbench/releases/download/v1.0.0/FocalBench-1.0.0-x86_64.AppImage)
+[![Download Flatpak for Linux x86-64](docs/download-flatpak.svg)](https://github.com/dd2912/focalbench/releases/download/v1.0.0/FocalBench-1.0.0-x86_64.flatpak)
 
-[News](#news) · [Release v0.3.0](https://github.com/dd2912/focalbench/releases/tag/v0.3.0) · [Installation instructions](#install-focalbench) · [Run from source](#run-the-sample)
+[News](#news) · [Release v1.0.0](https://github.com/dd2912/focalbench/releases/tag/v1.0.0) · [Installation instructions](#install-focalbench) · [Run from source](#run-the-sample)
 
 Calibrate a camera from ChArUco or checkerboard photos. Follow a live capture guide, inspect poses in 3D, compare lens models and check the result on separate images. Processing stays on your machine.
 
 ![FocalBench showing a detected target, target-fixed camera poses and per-image errors](docs/workspace.png)
 
 ## News
+
+**December 31, 2026 — FocalBench v1.0.0**
+
+- **[Guided capture](docs/quality.md#balance-a-capture-session)** can follow a partly visible ChArUco board. Match the gold outline and hold still. Auto-save accepts a steady, aligned view even when no crossing lands in the extreme corner. Press **Space** to save a frame manually.
+- **[Compare runs](docs/quality.md#compare-two-runs)** lets you pin a calibration, change the fit and test both versions on the same new photos. Inspect the same crossing in each run to see where the error changed.
+- **[Corner inspection](docs/quality.md#inspect-a-corner)** lets you combine overlays, adjust the error scale and hover over a detection to see the measured and predicted positions. Press **F11** for full screen.
+- **[Split view](docs/quality.md#inspect-the-correction)** lets you drag a divider across a photo to compare the original with the undistorted image.
+- **Prefer sharpest of 3 steady frames** optionally saves the frame with the strongest measured edges. Check accuracy on fresh photos after calibration.
+
+The [desktop roadmap](docs/desktop-roadmap.md) compares design ideas from other tools and reports the results of testing the new controls.
+
+![Comparing a baseline with a refit on identical check photos](docs/compare-runs.png)
 
 **December 28, 2026 — FocalBench v0.3.0 brings guided calibration to the desktop app**
 
@@ -56,13 +68,15 @@ The sample renders twelve JPEGs from a known camera. It runs the actual detector
 ## Calibrate your camera
 
 1. Open **Target** and count **squares** across and down. ChArUco also needs the black marker side and dictionary. [Print the default SVG](docs/target.svg) or use **Save printable SVG**. Print at actual size and mount flat. **Check print size** shows where to measure, checks both dimensions and explains what a scaling error does to distances.
-2. Lock focus, zoom and resolution. Collect 12–25 sharp views across the frame with different distances and tilts about both axes. Set aside fresh poses for validation. Each selected image needs at least six non-collinear detected corners.
-3. Choose **Capture → Start camera** for live guidance. **Mirror live preview** starts on for a camera facing you. Turn it off under the preview to see the image as saved. To practice offline, use **Replay folder**. To fit existing photos, drop a training folder into the window or choose **Import**. Use **+** to append images.
+2. Lock focus, zoom and resolution. Plan for 12–25 sharp views at different distances and tilts about both axes. Check coverage as you go. Even a full grid can have sparse corners. Reserve fresh poses that also reach the corners for validation. Each selected image needs at least six non-collinear detected corners.
+3. Open **Capture**, choose your camera by name and click **Start camera**. Follow the arrow and match the gold outline. **Partial board** lets part of a ChArUco print leave the frame. Match the visible outline and hold still. The [coverage map](docs/quality.md#balance-a-capture-session) tracks the points you capture. Keep plain checkerboards fully visible. Press **Space** to save or enable **Auto-save when aligned and steady**. **Mirror live preview** starts on for a camera facing you. To practice offline, use **Replay folder**. To continue an existing session, **Import** the training folder first and keep **Add to current images** checked in Capture.
 4. Choose **Automatic** for a quick fit or **Precision** for a wider comparison. Click **Calibrate → Explain errors**. Click a bar or 3D origin to inspect that image. If the guide flags print flex or motion, use **Inspect photo** and repeat the view with a rigid target. Exclude a photo only after identifying a problem.
 5. Open **Quality** to plan missing poses and inspect the **Stability map**. Use **Validate photos** on your reserved images. **Check distance** tests a separately measured span on a flat target.
 6. **Export** writes results. **Project → Save project as** stores settings, image paths and exclusions. Reopening a project reruns detection and fitting. Keep its source images available and save a JSON report to preserve validation results.
 
-Scroll over an image to zoom and drag to pan. Hover over corners for coordinates and residuals. Drag the 3D view to orbit or double-click to reset. Switch between **Target fixed** and **Camera fixed** to inspect the same geometry in different frames.
+Scroll over an image to zoom and drag to pan. On **Original**, turn on **Residuals** and hover over a dot for the actual error in pixels. Set **Error scale** to **1×** for the true gap or **100×** to make a small miss easier to see. The lines zoom with the photo. Double-click to reset.
+
+Drag the 3D view to orbit or double-click to reset. Switch between **Target fixed** and **Camera fixed** to inspect the same geometry in different frames.
 
 ## Choose a workflow
 
@@ -163,14 +177,14 @@ Choose one package for **x86-64 Linux** and open a terminal in the folder where 
 **AppImage** includes Python, Qt, NumPy and OpenCV. Use a graphical Linux system with glibc 2.34 or newer. If FUSE is unavailable, insert `--appimage-extract-and-run` before `gui`.
 
 ```sh
-chmod +x FocalBench-0.3.0-x86_64.AppImage
-./FocalBench-0.3.0-x86_64.AppImage gui --mode precision --demo
+chmod +x FocalBench-1.0.0-x86_64.AppImage
+./FocalBench-1.0.0-x86_64.AppImage gui --mode precision --demo
 ```
 
 **Flatpak** uses the Freedesktop 25.08 runtime. Install the bundle once per user and launch it from the desktop menu or terminal.
 
 ```sh
-flatpak install --user ./FocalBench-0.3.0-x86_64.flatpak
+flatpak install --user ./FocalBench-1.0.0-x86_64.flatpak
 flatpak run io.github.dd2912.FocalBench gui --mode precision --demo
 ```
 

@@ -13,14 +13,24 @@ Mixed image sizes prevent fitting. **Keep … only** unchecks other resolutions 
 ![Photo check showing 12 sample photos with 69 occupied cells and four empty corner boxes](photo-check.png)
 
 1. Enter the measured **Target** dimensions. A 14 × 13 checkerboard has 13 × 12 interior corners. For ChArUco, specify the marker dictionary, printed black marker side and first marker ID too.
-2. Select **Capture**. Choose the camera index, resolution and save folder, then **Start camera**. The device opens only on request. **Replay folder** uses local photos one at a time, with automatic saving disabled.
-3. Match the gold outline. Early poses use approximate perspective. After three usable views, the preview attempts a quick calibration. Vary tilt about both axes, rotation, distance and position. Keep the board rigid, sharp and well lit.
-4. **Save frame** preserves an unannotated, full-resolution PNG under a unique name. Optional auto-save requires three consecutive qualifying frames with stable detection, adequate contrast, edge strength, square pitch, pose novelty and alignment. With a corner box selected, auto-save waits for a measured point inside it. With a camera estimate, possible print flex or motion also pauses auto-save. You can still save a usable, distinct view manually.
+2. Select **Capture**. Pick a camera by name, choose a resolution and save folder, then click **Start camera**. The number distinguishes feeds with the same name. Refresh the list after connecting a device, or use **Camera number…** if a name is missing. The camera opens only on request. **Replay folder** steps through local photos with automatic saving disabled.
+3. Follow the arrow and match the gold outline. The first poses use approximate perspective. After three usable views, the preview attempts a quick calibration. Move the board across the image, vary its distance and tilt it about both axes. Keep it rigid, sharp and well lit.
+4. Click **Save frame** or press **Space** during live capture. Each save writes an unannotated, full-resolution PNG under a unique name. **Auto-save when aligned and steady** waits for three consecutive frames with stable detection, adequate contrast, edge strength, square pitch and a distinct pose that matches the outline. With a camera estimate, possible print flex or motion also pauses auto-save. You can still save a usable, distinct view manually.
 5. Choose **Import saved frames**. The selected workflow refits from the saved images. Closing without importing leaves the PNGs in the save folder.
 
-The small coverage map counts the included project photos and saved frames. Gold points preview the current frame. The count below the map estimates how many empty cells it would fill. If the guide predicts no crossing in a box, **Save edge view** lets you keep a useful aligned photo manually. The missed box stays open and auto-save still requires a measured crossing.
+**Prefer sharpest of 3 steady frames** appears when auto-save is on. It keeps the frame with the highest median edge strength along the weaker direction at each crossing. A tie goes to the later frame. All three must qualify in a row. Motion, a failed check or changing the goal resets the selection. **Save frame** still takes the current image. The option starts off because a stronger edge does not guarantee a more accurate camera. See the [controlled burst experiment](desktop-roadmap.md#what-we-measured).
 
-With auto-save enabled, **Pause at coverage goal** switches it off once at least 12 views cover 48 of 96 working-area cells and all four corner boxes. The camera stays open. You can continue manually or enable auto-save again. This optional pause measures coverage only. Confirm accuracy on fresh photos after calibration.
+### Balance a capture session
+
+To resume a session, **Import** the folder, select **Capture**, and keep **Add to current images** checked. Use the same camera, focus, print and resolution. The guide starts from the checked photos. **Replay folder** by itself previews files without counting them as saved observations.
+
+**Saved points by area** shows each quarter’s share of measured crossings. Brighter cells have more saved points. Gold dots preview the current frame. Only a save changes the counts. Click an available quarter to choose a different target.
+
+Match the gold outline and hold still. **Partial board** allows part of the ChArUco print to extend outside the frame. Match the visible portion. Keep plain checkerboards fully visible. You can save an aligned shot even if no point lands in the extreme corner.
+
+The guide considers sparse areas, previous poses and the expected improvement in projection precision. It favors repeat measurements near the corners and recalculates the choices after each save. When feasible it changes sides after two views on the same half.
+
+With auto-save enabled, **Pause at coverage goal** pauses after at least 12 views cover at least 48 of 96 working-area cells, with at least 15% of measured points in each quarter. Leave it off to keep adding photos to an already balanced session. The camera stays open when auto-save pauses. Check accuracy on fresh photos with detections in each corner you care about.
 
 ### Which way should I move?
 
@@ -28,11 +38,11 @@ With auto-save enabled, **Pause at coverage goal** switches it off once at least
 
 ![The mirror switch sits below the live image. A note maps the top right of the preview to the top left of the saved photo.](live-mirrored.png)
 
-In this synthetic example the guide asks you to move **right and up** on screen. Compare the [same frame with mirroring off](live-camera.png). The instruction changes to **left and up** and the target box switches sides. Both views aim for the top left of the saved photo.
+In this synthetic example the guide asks you to move **right and up** on screen. Compare the [same frame with mirroring off](live-camera.png). The instruction changes to **left and up** and the outline switches sides. Both views aim for the top left of the saved photo.
 
-**Quality → Capture guide** projects feasible full-board placements through the fitted lens. It considers missing coverage and predicted corner uncertainty after accounting for target pose, corner weights and any fitted bend. Each proposal assumes the previous suggestions have been taken. Replan after each actual capture. The estimate uses typical precision for new points. A defective print or changing focus can defeat these predictions.
+**Quality → Capture guide** projects feasible full-board placements through the fitted lens. It considers missing coverage and predicted corner uncertainty after accounting for target pose, corner weights and any fitted bend. Each proposal assumes the previous suggestions have been taken. Opening live capture from here starts with the selected pose. Open **Capture** directly to plan from your checked images, including partial ChArUco views. The estimate uses typical precision for new points. A defective print or changing focus can defeat these predictions.
 
-The solid gold box spans 10% of the working width and height. Gold rings show predicted grid crossings in that box. In **Open live capture**, look for a teal ring and a point count. **Box empty** means the detector has yet to find a crossing there. The movement hint estimates how far the nearest detected point needs to move in original image pixels. Follow the directions on the preview even if your camera faces you. On a cropped working area the box can be well inside the photo. Hiding the overlay leaves the measurement check active.
+The gold outline in **Quality → Capture guide** shows a suggested board placement. In live capture follow the outline and movement hints. You can review actual corner coverage afterward in **Photo check**.
 
 If a tilted board cannot reach the corner at a readable scale, the planner tries a flatter pose. Keep a variety of tilts elsewhere. If even the flattest plan misses the box, try a higher resolution in a new session or a target with more squares. A smaller print of the same grid also shrinks its markers. You still need enough pixels per marker to decode it.
 
@@ -70,7 +80,17 @@ Read the bars across the top first. Teal means the gap is within the limit, incl
 
 The diagram uses one magnification for three real examples. Switch from **Largest miss** to **Near median** or **Near P95**. A percentile may fall between measured values, so each example uses the nearest actual corner. The orange ring marks the prediction and the teal dot marks the detection. The dotted legs show the horizontal and vertical components. The straight line gives their combined length.
 
-**Inspect this corner** or **Inspect largest miss** opens the corresponding photo. Residuals go **from predicted to measured**. The photo overlay has its own magnification, shown at the bottom. Hover to read an offset in pixels. Double-click to reset. Repeated lines pointing the same way in the same sensor area deserve a closer look. The area average gives one vote to each distinct pose group.
+### Inspect a corner
+
+Choose **Inspect this corner** or **Inspect largest miss** to center a measurement on its photo. You can also select **Original** and combine **Corners**, **IDs**, **Residuals** and **Error colors**. Residuals and error colors appear on photos used in the fit. Press **F11** or the expand button for full screen. **Esc** returns to the workspace.
+
+The orange line runs **from predicted to detected**. The dot stays on the detection. **Error scale** moves the orange ring away from the dot so you can see a tiny miss. At **1×** the ring marks the actual prediction. At **100×**, a 0.05 px miss spans 5 image pixels. Zooming the photo to 200% makes that line 10 pixels long on screen. The measured error stays 0.05 px.
+
+Hover over a dot to see the original pixels and both positions without the extra error magnification. Δx and Δy are detected minus predicted, positive to the right and down. The error is their combined distance. In this example the detection is slightly left of the prediction and about 0.22 px below it.
+
+![A selected corner with a 100× residual and a magnifier showing the measured and predicted positions](corner-inspection.png)
+
+**Auto** picks one multiplier for the run so the 95th percentile error spans about 4% of the shorter image side, within the 1× to 500× range. Drag the slider or type a multiplier to override it. **Error colors** shades detections from cyan at zero to red at or above the 95th percentile. Repeated lines pointing the same way in the same sensor area deserve a closer look. The area average gives one vote to each distinct pose group.
 
 ### Possible print flex or motion
 
@@ -86,6 +106,34 @@ For small ChArUco boards first try moving closer. For existing images, **Retry s
 
 Recovery only runs on detections with fewer than six corners. It needs a recognizable marker to locate the crop. It decodes a sharpened enlargement, checks at least three unique marker IDs against the layout and tests dark and light quadrants in the original pixels. Opposite intensities around each crossing refine its center once on the native image, even with `--refine`. The projection check cannot create observations. Clear detections are unchanged. The [METRIC checks](precision.md#real-robot-check) give measured examples and limitations.
 
+## Compare two runs
+
+**Quality → Compare runs** lets you test a change to the fit or the training set. **Lens comparison** instead uses folds within the training set to suggest a model.
+
+Try this from the project root after [installing from source](../README.md#run-the-sample).
+
+```sh
+focalbench gui --mode professional --demo
+```
+
+1. Open **Quality → Compare runs → Pin current as baseline**. The initial pinhole fit estimates k3. This is run A.
+2. Select **Edit lens settings**, uncheck **k3** under **Estimated parameters**, apply the settings and select **Calibrate**. This fixes k3 at zero for run B.
+3. Return to **Quality → Compare runs**. Click **Test both on sample**. On OpenCV 4.14 the two training errors are close, about 0.0451 and 0.0457 px RMS. On 314 corners from eight new photos, A scores 0.0890 px and B scores 0.1100 px RMS. A positive change means higher error in B. Deltas use unrounded values.
+4. Pick a row, then use **Inspect A** and **Inspect B** to see the same corner on each version of the photo. The app picks the point where error magnitude changed most. Try **Separate corners** to check each prediction using other points for the board pose. The photo inspector shows the whole photo, while the comparison table summarizes B's working area.
+5. Select **Guide to peak** or click the map to plan another observation. The map aligns baseline rays to the current camera with one rotation over shared valid directions. It shows disagreement in B's pixels at 40 × 30 sample locations. Stripes indicate missing rays. The map alone cannot identify the more accurate run.
+
+![Two pinhole runs differ most in their corner predictions](compare-runs.png)
+
+For your own data, keep the same camera, focus, resolution and print. Pin A before adding photos or changing settings. **Test both…** detects the check images once with the current marker recovery setting. Both runs use the original measurements and their own frozen lens and shared print shape. Detections used or automatically filtered by either fit are excluded from both tests. Similar poses can still give weak evidence. The table pools only corners scored by both runs, sorts photos by the absolute change in RMS and shows how many were usable. Hover over the count for skipped photos. **Save JSON** records both validation reports, the paired scores and the ray map when available.
+
+The comparison stays separate from the current camera's validation. Keep fresh photos for a final **Validate photos** check after tuning. A new fit clears the paired scores. The baseline stays in memory while editing this project and clears on a new image set, opening a project, changing targets or closing the app.
+
+### Inspect the correction
+
+After calibration click **Split view** above the photo. Drag the divider or use the left and right arrow keys. Both sides share zoom and pan. Double-click to reset. Look for lines near the edges that still curve after correction. The right side uses the same mapping as the undistorted PNG export. Choose **Original** to restore your overlays in sensor coordinates.
+
+![A divider compares the original photo with its undistorted version](split-view.png)
+
 ## Compare models fairly
 
 **Automatic** compares pinhole with k3 fixed or free, fisheye and rational lenses. **Precision** also tests smooth local corrections and a fixed target shape. **Research** adds the pinhole spline with fixed k3 and the stereographic spline with free k3 to the comparison and keeps your chosen fit active. **Professional** lets you run a comparison on demand. **Fit selected model** switches to a manual fit on the checked images.
@@ -93,7 +141,7 @@ Recovery only runs on detections with fewer than six corners. It needs a recogni
 - The default four folds keep poses within 1.2% RMS displacement of the image diagonal together, including chains of similar photos. **Session folders and poses** also keeps each folder together. Lens comparison needs at least four groups and six usable photos, or five photos for Precision. Every fold must leave at least three training views. If selection fails, Automatic warns and attempts a pinhole fit with k3 fixed.
 - Each candidate screens only its training portion. An unusually large per-view RMS must exceed a robust cutoff. Filtering preserves unique grid cells and corner boxes, removes at most 20% of the views and never deletes a file. Disable it under **Lens → Quality checks**.
 - Each held-out pose is fitted with the camera fixed. RMS and P95 use all original detector coordinates for every candidate. Corner shift is the largest corner RMS displacement on a 20 × 20 working-area grid across refits. Each refit is aligned to the first fold with a single rotation. Hover over **Corner boxes** to see how many training points reached each box.
-- Use **Lens → Measurements** to test adaptive subpixel refinement, gradient-based directional weights and shared or per-photo bow. Refinement uses local intensity symmetry for ChArUco and an adaptive OpenCV window for checkerboards. Original detections stay available. The weights express relative precision and can be misleading with glare or clipping. Check the **Refinement** and **Precision** image overlays. The latter shows directional measurement quality in any workflow.
+- Use **Lens → Measurements** to test adaptive subpixel refinement, gradient-based directional weights and shared or per-photo bow. Refinement uses local intensity symmetry for ChArUco and an adaptive OpenCV window for checkerboards. When the data is available, **Advanced** shows **Refinement** and **Corner weights** below the photo. Purple squares show the starting points of magnified refinement shifts. Longer ellipse axes indicate weaker gradients. Hover for the weak and strong edge strengths. Glare and clipping can make these relative precision estimates misleading.
 
 This is an independent implementation informed by [Hu’s preprint on held-out model selection](https://arxiv.org/abs/2609.10082), [Hagemann et al. on target deformation](https://arxiv.org/abs/2110.07322) and [Schöps et al. on flexible camera models](https://arxiv.org/abs/1912.02908). See [the model equations](calibration.md) for the specific parameterization and assumptions.
 

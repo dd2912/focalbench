@@ -60,6 +60,67 @@ def test_marker_transfer_does_not_fit_the_three_scored_points():
     assert shifted["test_sha256"] != exact["test_sha256"]
 
 
+def test_live_charuco_reaches_repeated_corner_poses_on_a_distorted_camera():
+    from focalbench import View, calibrate
+    from focalbench.capture import check_frame
+    from focalbench.guidance import corner_pose_counts, guide_target, plan_views, starter
+    from focalbench.quality import corner_masks
+
+    board = Board(columns=11, rows=9, square_mm=25, marker_mm=16)
+    size = (640, 480)
+    k = np.array([[610.0, 0, 327], [0, 615, 250], [0, 0, 1]])
+    d = np.array([-0.36, 0.13, -0.001, 0.0005, 0])
+    ids = np.arange(board.corner_count)
+    views = []
+    for i in range(3):
+        pose = np.asarray(starter(board, size, i)["pose"])
+        uv = cv.projectPoints(board.points(ids), pose[:3], pose[3:], k, d)[0][:, 0]
+        views.append(View(Path(f"{i}.png"), size, ids, uv))
+    fit = calibrate(views, board, Settings(fixed=("k3",)))
+    # Exact seed projections should recover the camera well below detector precision.
+    np.testing.assert_allclose(fit.K, k, atol=1e-4, rtol=0)
+    partial = 0
+    for i in range(12):
+        spec = plan_views(fit, attempts=96, live=True)["suggestions"][0]
+        zone = spec["zone"]
+        mesh, goal = guide_target(board, size, spec, fit)
+        if "visible_ids" in spec:
+            partial += 1
+            assert (mesh < 0).any() or (mesh >= size).any()
+            assert len(goal.ids) < board.corner_count
+            assert ((goal.pixels >= 0) & (goal.pixels < size)).all()
+        assert corner_masks(goal.pixels, size).sum(axis=1).tolist() == spec["added"]
+        _, frame = next(guidance["render_poses"](fit, k, d, [spec], noise=1.5, seed=i))
+        hits = corner_masks(frame.view.original, size)[zone]
+        assert hits.any()
+        if "visible_ids" in spec and partial == 1:
+            # The planner can aim for a crossing without requiring it for capture.
+            miss = View(frame.view.path, size, frame.view.ids[~hits], frame.view.original[~hits])
+            manual, reason = check_frame(
+                replace(frame, view=miss),
+                board,
+                fit.views,
+                miss,
+                goal,
+            )
+            assert manual and not reason
+        assert check_frame(
+            frame,
+            board,
+            fit.views,
+            frame.view,
+            goal,
+            camera=fit,
+        ) == (True, "")
+        fit = replace(
+            fit, views=[*fit.views, frame.view], poses=np.vstack([fit.poses, spec["pose"]])
+        )
+    assert partial > 0
+    np.testing.assert_array_equal(
+        corner_pose_counts(fit.views, board, fit.settings.region), [3] * 4
+    )
+
+
 @pytest.mark.parametrize("size", [(640, 480), (480, 640)])
 def test_low_resolution_guide_reaches_every_box_after_render_and_detection(size):
     from focalbench.capture import check_frame
@@ -86,7 +147,6 @@ def test_low_resolution_guide_reaches_every_box_after_render_and_detection(size)
             fit.views,
             frame.view,
             goal,
-            corner=(fit.settings.region, zone),
             camera=fit,
         ) == (True, "")
 
